@@ -957,8 +957,10 @@ workflow succeeds, not inferred from configuration.
 *(Status: the "in preparation" label was removed in 4a92ae3 on the
 strength of a `pip install agentbell` from public PyPI into a fresh venv
 (`FIELD_TEST.md`, 2026-09-05). `pipx install agentbell` from public PyPI was
-not re-run in that pass; the only pipx evidence is the isolated local-wheel
-test from 2026-09-03. The pipx half of this boundary is still open.)*
+not re-run in that pass; the pipx evidence then was the isolated local-wheel
+test from 2026-09-03. That gap was closed on 2026-10-10: both pip and isolated
+pipx installed 1.8.0 from public PyPI and passed version/startup checks
+(FIELD_TEST.md).)*
 
 The existing purge ownership model remains unchanged. A pipx installation is
 detected with `pipx list` and removed by calling `pipx uninstall agentbell`;

@@ -2,35 +2,31 @@
 
 [![CI](https://github.com/MoodTechBasti/agentbell/actions/workflows/ci.yml/badge.svg)](https://github.com/MoodTechBasti/agentbell/actions/workflows/ci.yml) [![PyPI](https://img.shields.io/pypi/v/agentbell.svg)](https://pypi.org/project/agentbell/) [![License: MIT](https://img.shields.io/github/license/MoodTechBasti/agentbell)](https://github.com/MoodTechBasti/agentbell/blob/main/LICENSE) ![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue.svg) ![Dependencies: 0](https://img.shields.io/badge/dependencies-0-brightgreen.svg)
 
-How many times today have you checked whether your AI agent is done yet?
+agentbell tells your phone when an AI coding agent finishes, fails, or needs you — and lets you answer from there.
 
-agentbell tells your phone when an agent finishes, fails, or needs you, and lets you answer from there.
+One Python file, no runtime dependencies. Pushes use [ntfy](https://ntfy.sh) (public or self-hosted), with optional [Telegram](#telegram). No account or server of your own is needed for public ntfy.
 
 ![Illustration: a phone showing two ntfy notifications from agentbell, "✅ npm run build succeeded (exit 0) in 4m12s" and an approval request "May I deploy to production?" with Approve and Deny buttons](https://raw.githubusercontent.com/MoodTechBasti/agentbell/main/docs/social-preview.png)
 
-It is a command-line tool in a single Python file with no dependencies. It needs no account and no server of your own. Pushes go through [ntfy](https://ntfy.sh), either the public ntfy.sh or your own server. Telegram is supported as an additional channel.
-
 ## What it does
 
-- **Pushes to your phone** when an agent turn finishes (with its duration), fails, or waits for your input. Where agentbell can measure a turn, turns shorter than a minute stay silent.
-- **Approvals from the phone.** `agentbell ask "Deploy to production?"` shows Approve and Deny buttons and waits. Your answer comes back as an exit code and as JSON.
-- **Watches any command.** `agentbell watch -- npm run build` pushes the result, exit code and duration, and passes the exit code through.
-- **Wires up agents for you.** Hooks for Claude Code, Codex, OpenCode, Gemini CLI, Kimi Code and Qwen Code, and rule files for Cursor, Windsurf, Cline, Continue, Zed and Aider. Any other agent can wire itself up from `agentbell integrate`.
-- **MCP server** with `notify` and `ask_approval` tools for desktop apps and editors.
-- **Webhook server** (`/notify`, `/ask`) for CI jobs and machines without agentbell installed.
-- **Quiet hours, a retry queue, history and `doctor`**: a push that cannot be sent is queued and retried later, and `doctor` prints the command that fixes a problem.
+- **Agent notifications:** finished, failed or waiting for you, depending on the [agent integration](#agents). Successful turns measured at under a minute stay silent.
+- **Phone approvals:** answer a question from ntfy or Telegram; scripts can check the [approval JSON](#gating-a-script-on-an-approval).
+- **Command watching:** `agentbell watch -- npm run build` pushes the result and duration, and preserves the command's exit code.
+- **Desktop and CI integration:** an [MCP server](#mcp-desktop-apps-and-editors) and a [webhook](#webhook-for-ci-and-remote-machines), plus quiet hours, retry queues and diagnostics.
 
-Status: beta. The Claude Code, Codex and OpenCode hooks have been in daily use since August 2026 (versions 1.6.x), and the Kimi Code hooks on two days. Much of the rest, including everything that changed in 1.7.0 and 1.8.0, has only been tested by the automated test suite so far. The [status and limits](https://github.com/MoodTechBasti/agentbell#status-and-limits) section lists which parts.
+Status: beta, used and manually tested by the maintainer across all twelve supported agents, with ongoing OpenCode use confirmed on 2026-12-05. See [status and limits](#status-and-limits).
 
 ## Install
 
-You need Python 3.9 or newer and the free ntfy app on your phone ([Android and iOS](https://docs.ntfy.sh/subscribe/phone/)).
+You need Python 3.9+ and the free [ntfy phone app](https://docs.ntfy.sh/subscribe/phone/).
 
 ```bash
-pipx install agentbell        # recommended: isolated, and on your PATH
+pipx install agentbell        # isolated install, available on your PATH
 ```
 
-Other ways:
+<details>
+<summary>Other install methods, including Windows</summary>
 
 ```bash
 pip install agentbell         # inside a virtual environment
@@ -40,15 +36,17 @@ git clone https://github.com/MoodTechBasti/agentbell
 cd agentbell && ./install.sh
 ```
 
-On **Windows** (PowerShell):
+On Windows (PowerShell):
 
 ```powershell
 py -m pip install --user agentbell
 py -m agentbell init
-py -m agentbell doctor     # if `agentbell` is not found, this prints the PATH fix
+py -m agentbell doctor     # prints the PATH fix if `agentbell` is not found
 ```
 
-The test suite runs on Windows in CI, but these steps have not been run by hand on a Windows machine yet.
+Until the command is on your PATH, use `py -m agentbell` in place of `agentbell` below.
+
+</details>
 
 ## 60-second setup
 
@@ -56,28 +54,37 @@ The test suite runs on Windows in CI, but these steps have not been run by hand 
 agentbell init
 ```
 
-The wizard does the following:
+The wizard sets up your server and random topic, offers agent hooks, optional Telegram and quiet hours, then sends a test push.
 
-1. It suggests ntfy.sh and a long random topic, or takes your own server and topic.
-2. It shows the two topics to subscribe to in the ntfy app, for example `my-agentbell-topic-7f3a` and `my-agentbell-topic-7f3a-responses` (the second one carries your answers). Your topic will be a different random name.
-3. It asks about Telegram (optional).
-4. It asks for quiet hours, which are optional.
-5. It offers hooks for the agents it finds.
-6. It sends a test push and prints the next steps.
-
-Then:
-
-1. Make sure the ntfy app is subscribed to both topics. `init` prints them again at the end.
-2. Check both directions:
+1. Subscribe in the ntfy app to **both topics printed by the wizard**: your main topic and its `-responses` topic for answers.
+2. Check delivery and tap **Approve** on the question:
 
    ```bash
-   agentbell test                                            # push + delivery check
-   agentbell ask "Did this reach my phone?" --timeout 60     # tap Approve
+   agentbell test
+   agentbell ask "Did this reach my phone?" --timeout 60
    ```
 
-3. Anything wrong: `agentbell doctor`.
+3. Finish a turn in your agent. Successful turns measured at under 60 seconds stay silent; `agentbell history --limit 10` shows why.
 
-For scripts, `init --non-interactive` takes everything as flags (`--server`, `--topic`, `--ntfy-auth`, `--quiet-hours`, `--quiet-hours-mode`, `--no-test`, `--no-hooks`, …). See `agentbell init --help`.
+For deployment scripts, check **`approved: true`** in the [JSON result](#gating-a-script-on-an-approval): exit 0 also includes free-text answers.
+
+Anything wrong? Run `agentbell doctor`, then see [Troubleshooting](#troubleshooting). For scripted setup, `agentbell init --non-interactive` accepts flags; see `agentbell init --help`.
+
+## Troubleshooting
+
+Start with `agentbell doctor`. It checks the install, PATH, config, server, quiet hours, hooks, MCP, queue and state directory, and it prints a fix command for each problem.
+
+| Symptom | Check |
+|---|---|
+| Nothing arrives | Are you subscribed to the topic in the ntfy app? Run `agentbell test`, then `agentbell doctor`. |
+| Nothing arrives, no error | `agentbell history --limit 10` shows `suppressed`, `deferred`, `queued` or `hook.skipped_short`. |
+| Pushes are waiting | `agentbell queue list`, then `agentbell queue flush`. |
+| An agent never pushes | `agentbell hooks` (for a rule-file agent, run it inside that repo), then `agentbell verify --agent <slug> --since 1h` after one real turn. |
+| No buttons on the question | On a protected ntfy server, set `ntfy.action_auth`. On Telegram, the bot must be running (`agentbell bot status`). |
+| A typed reply was ignored | Another question was open, one had ended unanswered less than a minute before, or the reply reached agentbell more than 30 seconds after it was sent. Tap the button, use Reply, or send `APPROVED <id>`. `history` shows `stale_answer` with the reason. |
+| Upgraded and something is off | Re-run `agentbell hooks install <agent>` for each wired agent, and `agentbell bot install-service` if you use it. Restart a bot that is still running from the old version. |
+
+When you [open an issue](https://github.com/MoodTechBasti/agentbell/issues/new/choose), include `agentbell --version` and the output of `agentbell verify`, not `doctor`.
 
 ## Agents
 
@@ -88,22 +95,22 @@ agentbell hooks                                 # status: what is wired, and how
 
 `hooks install all` also writes the six rule files (see below) into the current directory.
 
-| Agent | What agentbell writes | Scope | Pushes | Real-world use |
-|---|---|---|---|---|
-| Claude Code | hooks in `~/.claude/settings.json` | global | finished (with duration), failed, needs input, permission dialog | yes, daily since Aug 2026; the permission-dialog push is new in 1.7.0 and not field-tested |
-| Codex | hook block in `~/.codex/config.toml` | global | finished (with duration) | yes, daily since Aug 2026 |
-| OpenCode | plugin `~/.config/opencode/plugin/agentbell.js` | global (`--project`: that repo) | finished (with duration), failed, permission asked | daily use since Aug 2026 on OpenCode 1.x; the current plugin covers the 1.x and 2.x loader contracts in offline tests but is not field-tested - re-run `hooks install opencode` after upgrading |
-| Kimi Code | hook block in `~/.kimi-code/config.toml` | global | finished (with duration), failed | yes, on two days in Aug 2026 |
-| Gemini CLI | `AfterAgent` hook in `~/.gemini/settings.json` | global | finished (every turn: Gemini has no failure event, and no duration is measured) | not yet |
-| Qwen Code | hooks in `~/.qwen/settings.json` | global | finished (with duration), failed | not yet |
-| Cursor | `.cursor/rules/agentbell.mdc` | per project | finished, needs input, failed (rule) | not yet |
-| Windsurf | `.windsurf/rules/agentbell.md` (plus a legacy `.mdc`) | per project | same (rule) | not yet |
-| Cline | `.clinerules/agentbell.md` | per project | same (rule) | not yet |
-| Continue | `.continue/rules/agentbell.md` | per project | same (rule) | not yet |
-| Zed | a marked block in `.rules` | per project | same (rule) | not yet |
-| Aider | an Aider-only block in `AGENTS.md` | per project | same (rule) | not yet |
+| Agent | What agentbell writes | Scope | Pushes |
+|---|---|---|---|
+| Claude Code | hooks in `~/.claude/settings.json` | global | finished (with duration), failed, needs input, permission dialog |
+| Codex | hook block in `~/.codex/config.toml` | global | finished (with duration) |
+| OpenCode | plugin `~/.config/opencode/plugin/agentbell.js` | global (`--project`: that repo) | finished (with duration), failed, permission asked |
+| Kimi Code | hook block in `~/.kimi-code/config.toml` | global | finished (with duration), failed |
+| Gemini CLI | `AfterAgent` hook in `~/.gemini/settings.json` | global | finished (every turn: Gemini has no failure event, and no duration is measured) |
+| Qwen Code | hooks in `~/.qwen/settings.json` | global | finished (with duration), failed |
+| Cursor | `.cursor/rules/agentbell.mdc` | per project | finished, needs input, failed (rule) |
+| Windsurf | `.windsurf/rules/agentbell.md` (plus a legacy `.mdc`) | per project | same (rule) |
+| Cline | `.clinerules/agentbell.md` | per project | same (rule) |
+| Continue | `.continue/rules/agentbell.md` | per project | same (rule) |
+| Zed | a marked block in `.rules` | per project | same (rule) |
+| Aider | an Aider-only block in `AGENTS.md` | per project | same (rule) |
 
-The "real-world use" column comes from [FIELD_TEST.md](https://github.com/MoodTechBasti/agentbell/blob/main/FIELD_TEST.md). "Not yet" means untested, not known good: the installer and the config format are covered by the automated tests, but no real agent turn has been recorded.
+All twelve integrations have been manually tested by the maintainer. [FIELD_TEST.md](https://github.com/MoodTechBasti/agentbell/blob/main/FIELD_TEST.md) records the current maintainer report and earlier detailed results. After upgrading, re-run `agentbell hooks install <agent>` to update its generated hooks or plugin.
 
 **Global hooks** (the first six) apply in every repository. They are deterministic lifecycle hooks: the agent host runs them, and the model has no say in it.
 
@@ -200,8 +207,6 @@ Use `--priority` and `--fail-priority` to change the priorities, and `--title` o
 - The command keeps the terminal: `sudo` password prompts work, and Ctrl-C and Ctrl-Z reach the command. `watch` then waits for the command to end and sends the push anyway. If the push itself hangs, Ctrl-C queues it and exits (not on Windows).
 - On Windows, `watch` finds `.cmd` and `.bat` tools such as npm on `PATH`. It refuses arguments to them that contain `%`, `"` or a line break (exit 127), because `cmd.exe` would reinterpret them.
 
-This terminal and signal handling is new in 1.7.0 and covered by tests, but not yet checked by hand (FIELD_TEST rows 26–31 and 40).
-
 ## MCP: desktop apps and editors
 
 ```bash
@@ -235,7 +240,7 @@ missing or blank message, a `priority` outside the four names, a
 `timeout_seconds` that is not a whole number — comes back as a tool error
 (`isError`), with nothing sent and nothing asked.
 
-The MCP path has been checked once with a real host (GitHub Copilot CLI, 2026-08-21). The desktop-app registrations have not been field-tested yet.
+The detailed MCP field-test record includes GitHub Copilot CLI (2026-08-21); see [FIELD_TEST.md](https://github.com/MoodTechBasti/agentbell/blob/main/FIELD_TEST.md) for the current maintainer report and historical protocols.
 
 ## Webhook for CI and remote machines
 
@@ -377,52 +382,13 @@ Some things are not removed. Delete them yourself if you want them gone:
 - `AGENTBELL_*` variables in your shell profile
 - wiring that a self-integrated agent added to its own config
 
-## Troubleshooting
-
-Start with `agentbell doctor`. It checks the install, PATH, config, server, quiet hours, hooks, MCP, queue and state directory, and it prints a fix command for each problem.
-
-| Symptom | Check |
-|---|---|
-| Nothing arrives | Are you subscribed to the topic in the ntfy app? Run `agentbell test`, then `agentbell doctor`. |
-| Nothing arrives, no error | `agentbell history --limit 10` shows `suppressed`, `deferred`, `queued` or `hook.skipped_short`. |
-| Pushes are waiting | `agentbell queue list`, then `agentbell queue flush`. |
-| An agent never pushes | `agentbell hooks` (for a rule-file agent, run it inside that repo), then `agentbell verify --agent <slug> --since 1h` after one real turn. |
-| No buttons on the question | On a protected ntfy server, set `ntfy.action_auth`. On Telegram, the bot must be running (`agentbell bot status`). |
-| A typed reply was ignored | Another question was open, one had ended unanswered less than a minute before, or the reply reached agentbell more than 30 seconds after it was sent. Tap the button, use Reply, or send `APPROVED <id>`. `history` shows `stale_answer` with the reason. |
-| Upgraded and something is off | Re-run `agentbell hooks install <agent>` for each wired agent, and `agentbell bot install-service` if you use it. Restart a bot that is still running from the old version. |
-
-When you [open an issue](https://github.com/MoodTechBasti/agentbell/issues/new/choose), include `agentbell --version` and the output of `agentbell verify`, not `doctor`.
-
 ## Status and limits
 
-agentbell is in beta. [FIELD_TEST.md](https://github.com/MoodTechBasti/agentbell/blob/main/FIELD_TEST.md) records what has been checked on a real machine with a real phone, and what has not.
+agentbell is in beta. The maintainer has manually tested all twelve supported agents and confirmed ongoing OpenCode use on 2026-12-05.
 
-**Used for real** (Linux/WSL2, August–September 2026, versions 1.6.x):
-
-- ntfy pushes, and `ask` answered and approved from the phone.
-- Telegram in parallel with ntfy.
-- The Claude Code, Codex and OpenCode hooks in daily use, and the Kimi Code hooks on two days.
-- `pip install agentbell` from PyPI in a clean venv, and pipx with a locally built wheel.
-- Self-integration by GitHub Copilot CLI (hooks, MCP only, and rules only).
-
-**Covered by the automated tests, not yet checked on a real machine:**
-
-- Everything 1.7.0 changed (FIELD_TEST rows 26–46) and the 1.8.0 changes, including:
-  - `watch` signal and terminal handling
-  - the Claude Code permission-dialog push
-  - refusing typed replies while two questions are open, or when they arrive late
-  - bot service stop and restart
-  - Codex configs with other tables
-  - clearing credentials on a server change
-  - the OpenCode plugin on OpenCode 1.x and 2.x
-  - refusing MCP tool calls that break the tool schema
-- The Gemini CLI and Qwen Code hooks.
-- The six rule-file agents.
-- The MCP registrations for desktop apps.
-- `pipx install` from PyPI.
-- `bot install-service` under a real systemd or launchd.
-- Windows: CI and WSL-interop tests only.
-- macOS: CI only.
+- **Manual use:** [FIELD_TEST.md](https://github.com/MoodTechBasti/agentbell/blob/main/FIELD_TEST.md) records the current maintainer report and earlier protocols with dates and versions.
+- **Public PyPI installs:** both `pip` in a fresh venv and isolated `pipx` installed **1.8.0** successfully on **2026-10-10**; version and startup checks passed.
+- **Automated coverage:** CI runs on Linux, macOS and Windows. Version-specific fixtures cover both OpenCode 1.x and 2.x.
 
 **Known limits:**
 
@@ -461,7 +427,7 @@ py -m unittest discover -s tests -v        # Windows
 - [CHANGELOG.md](https://github.com/MoodTechBasti/agentbell/blob/main/CHANGELOG.md): what changed in each version; read it before upgrading
 - [DECISIONS.md](https://github.com/MoodTechBasti/agentbell/blob/main/DECISIONS.md): why it is built this way
 - [FIELD_TEST.md](https://github.com/MoodTechBasti/agentbell/blob/main/FIELD_TEST.md): what has been checked by hand
-- Field reports are welcome, especially for the agents marked "not yet".
+- Field reports are welcome, especially after agent upgrades or on additional operating systems.
 
 ## License
 
