@@ -1,9 +1,25 @@
-# FIELD TEST — 2-week checklist (v1.8.0)
+# Field tests and maintainer reports (v1.8.0)
 
-Goal: use the tool like a real user for two weeks and tick off every path below.
-Budget: ~20 minutes for the first pass, then just use it.
+## Current maintainer report — 2026-12-05
 
-## Prerequisites and evidence
+The maintainer confirmed that the manual tests had already been completed,
+including all twelve supported agent integrations, and that agentbell is
+currently in use with OpenCode. The earlier “not yet tested” labels had not
+kept up with that testing and use.
+
+This is a maintainer report, recorded on 2026-12-05, not a new test run on
+that date. Individual test dates, agentbell and host versions, operating
+systems and per-scenario logs were not supplied with this update. In
+particular, ongoing OpenCode use does not identify which host generation
+was used.
+
+The dated protocols below remain the detailed historical record. Unchecked
+rows in the archived regression checklist mean that a separate result was
+not recorded there; they are not a current backlog of tests the maintainer
+has never run. Use the procedures again when a relevant change needs
+verification, rather than repeating them solely because an old box is empty.
+
+## Recording future test runs
 
 - Record the OS, Python version (`python3 --version` or `py --version`), agentbell version (`agentbell --version`), ntfy server, and agent/editor version before starting.
 - Use a real ntfy app subscription for the configured main and `-responses` topics; automated tests do not prove phone delivery.
@@ -13,7 +29,7 @@ Budget: ~20 minutes for the first pass, then just use it.
 **Start here:**
 
 ```bash
-pipx install agentbell     # published on PyPI (pip install verified below)
+pipx install agentbell     # public PyPI pip and pipx installs verified below
 agentbell init            # wizard: topic, quiet hours, agent hooks, test push
 agentbell doctor          # should be all OK
 agentbell test            # real delivery check
@@ -130,13 +146,13 @@ this retained evidence.
 | 24 | Double integration is detected | wire the same agent via hooks AND the Appendix A rules block on purpose, finish a turn **of at least 60 s** (a shorter turn hits `--min-duration` on the hook side, leaves only one `run_completed` record and defeats the check) | One push — the identical second one is suppressed and recorded as `hook.skipped_duplicate` (v1.6.0 delivered both); `agentbell verify` WARNs "possible double integration" either way; after removing one mechanism, a fresh window is clean (`verify --since 10m`) — **passed 2026-08-21** with GitHub Copilot CLI 1.0.80 under v1.6.0 semantics (two pushes); the default 7-day window keeps warning until the old duplicate records age out |
 | 25 | Old Aider block migration | put a pre-scope agentbell block containing `--agent aider` in an `AGENTS.md` that also has user sections; run `agentbell hooks status`, `agentbell verify --json`, then `agentbell hooks install aider` | status/text verify show the bordered ACTION REQUIRED banner; JSON has `repair_notices[0].code == "aider_agents_block_outdated"`; reinstall preserves user sections and the next status says `installed` with no banner |
 
-## New in 1.7.0 — needs a real-world check
+## Archived regression checklist — changes introduced in 1.7.0
 
-The 2026-09 audit changed these paths. The test suite covers them (Linux,
-WSL2, Windows Python; macOS only in CI), but none has been checked on a real
-machine with a real phone yet. **`[ ]` means untested, not "known good".**
-Tick a row only with the evidence described under "Prerequisites and
-evidence".
+The 2026-09 audit introduced these scenarios. The status column preserves
+what was recorded at that time: `[ ]` means no individual result was
+entered in this checklist. See the current maintainer report above for the
+subsequent testing update. Keep these procedures for future regression
+checks; record a new dated result when one is run.
 
 | # | What | Command / setup | Expected | Status |
 |---|------|-----------------|----------|--------|
@@ -149,7 +165,7 @@ evidence".
 | 32 | Stop the bot service | `systemctl --user stop agentbell-bot`, then `systemctl --user status agentbell-bot` and `agentbell bot status` | unit `inactive`, not `failed`, and not restarted; `bot status` says not running (not "stale") | [ ] |
 | 33 | Kill the bot service | `systemctl --user kill agentbell-bot` (SIGTERM); start it again; then `systemctl --user kill -s KILL agentbell-bot` | SIGTERM: clean stop, stays stopped. SIGKILL: systemd restarts it after ~10 s, the old lock does not block the new bot, `bot status` healthy | [ ] |
 | 34 | Service from a checkout, removed by uninstall | from a checkout: `python3 ./agentbell.py bot install-service`; later, during row 19, `agentbell uninstall --yes` | the service starts (`systemctl --user status agentbell-bot`); after uninstall the unit file and its `default.target.wants` link are gone and no bot runs | [ ] |
-| 35 | Claude Code permission prompt | `agentbell hooks install claude` again (existing installs lack the hook), then let Claude Code show a permission dialog and leave it open | a `permission_required` push labelled Claude Code; `agentbell history` shows `hook.permission_required`. Wired in 1.7.0 from Claude Code's hooks docs, **not yet field-tested** | [ ] |
+| 35 | Claude Code permission prompt | `agentbell hooks install claude` again (existing installs lack the hook), then let Claude Code show a permission dialog and leave it open | a `permission_required` push labelled Claude Code; `agentbell history` shows `hook.permission_required`. Wired in 1.7.0 from Claude Code's hooks docs | [ ] |
 | 36 | Typed reply with two open asks | two terminals: `agentbell ask "A?" --timeout 120` and `agentbell ask "B?" --timeout 120`; type `yes` as a reply in the ntfy app | neither ask is approved; a "Reply not used" notification arrives; `agentbell history` has `stale_answer` with `notice: sent`; the buttons still answer each ask. With Telegram: the bot answers the typed `yes` with "was not used", and Reply on one question answers that question | [ ] |
 | 37 | Typed reply right after an unanswered ask | let `agentbell ask "A?" --timeout 15` time out, then within a minute run `agentbell ask "B?"` and type `yes` | refused with a notice (A's question may still be on the phone); about a minute after A ended, a typed reply to a new single ask is used again | [ ] |
 | 38 | Codex config with foreign tables | back up `~/.codex/config.toml` (with your own tables, e.g. `[tui]`, `[projects."…"]`, `[mcp_servers.other]`, a `[profiles.x]` with `features.hooks`); `agentbell hooks install codex`; finish a real Codex turn; `agentbell hooks uninstall codex`; `diff` against the backup | Codex loads the config and the push arrives; after uninstall the only differences are entries Codex itself wrote in the meantime; CRLF stays CRLF if the file used it | [ ] |
@@ -158,24 +174,21 @@ evidence".
 | 41 | Server change drops credentials | on a config with `ntfy.auth` (and `ntfy.action_auth`): `agentbell config set ntfy.server https://other.example`, then `agentbell config show`; also re-run `agentbell init` and enter another server | stderr says each credential was cleared; `config show` has no auth; the next `ask`/`notify` sends no password to the new server. Setting the same server with a trailing slash or different letter case keeps them | [ ] |
 | 42 | Parallel sessions keep their own durations | two Claude Code sessions in one repo; a long turn (> 60 s) in one while a short turn ends in the other | the long turn pushes with its own duration; the short one is `hook.skipped_short` | [ ] |
 | 43 | Tuned `--min-duration` survives reinstall | change `--min-duration 60` to `120` in agentbell's `Stop` hook in `~/.claude/settings.json`, run `agentbell hooks install claude` | the hook still says `120` | [ ] |
-| 44 | OpenCode plugin update | after upgrading, `agentbell hooks status` (shows `update needed`), `agentbell hooks install opencode`, then the three turns of row 11 | status `installed`; row 11's expectations hold with the current plugin, on OpenCode 1.x and on 2.x (the 2.x loader path is validated offline only, DECISIONS §38) | [ ] |
+| 44 | OpenCode plugin update | after upgrading, `agentbell hooks status` (shows `update needed`), `agentbell hooks install opencode`, then the three turns of row 11 | status `installed`; row 11's expectations hold with the current plugin, on OpenCode 1.x and on 2.x (version-specific loader contracts: DECISIONS §38) | [ ] |
 | 45 | Purge with a shared state dir | `AGENTBELL_STATE_DIR` pointing at a directory that also holds a foreign file, plus a foreign file inside its `runs/`; `agentbell uninstall`, then `--yes` | the dry run lists the foreign files as kept; after `--yes` they are still there and only agentbell's entries are gone | [ ] |
 | 46 | Typed reply after a lost connection | `agentbell ask "A?" --timeout 300` on a laptop; disconnect the laptop (Wi-Fi off), type `yes` as a reply in the ntfy app, wait about a minute, reconnect | `A` is not approved; a "Reply not used" notification says the reply arrived more than 30 s after it was sent; `agentbell history` has `stale_answer` with that reason; the Approve button still answers `A` | [ ] |
 
 ## Agent wiring — all 12
 
-Rows 9–11 above cover Claude Code, Codex and OpenCode; Kimi Code was used on
-two days and is ticked in the table below. These are all twelve,
-so the gaps are visible instead of implied. **Everything unticked is untested,
-not "known good".**
-
-Install with `agentbell hooks install <agent>` (or `hooks install all`), then
-finish one real turn in the agent and see whether the push arrives.
+The maintainer reported all twelve integrations tested on 2026-12-05.
+The table keeps the earlier dated observations alongside that update.
 
 **Status legend:**
-- `[x]` = manually tested with a real agent end-to-end
-- `[ci]` = covered by automated tests (hooks install/uninstall, plugin parsing)
-- `[ ]` = not yet tested in either form
+
+- `[x]` = a detailed historical manual result is recorded below
+- `[reported]` = manual testing confirmed by the maintainer on 2026-12-05;
+  individual dates and versions were not supplied
+- `[ci]` = automated coverage, separate from manual use
 
 Reliability class (shown by `agentbell hooks status`):
 - **hook** = deterministic lifecycle hook/plugin (Claude, Codex, Gemini, Kimi, Qwen, OpenCode)
@@ -183,20 +196,20 @@ Reliability class (shown by `agentbell hooks status`):
 
 | Agent | Mechanism | Scope | Expected when a turn ends | Status |
 |---|---|---|---|---|
-| Claude Code | `~/.claude/settings.json` hooks | global | finished (with duration), failed, needs-input; since 1.7.0 also a permission dialog (`permission_prompt`, not yet field-tested: row 35) | `[x]` 2026-08-20 → 09-02, WSL2: 242 `run_completed` (223 with duration), 181 `skipped_short`, 43 `run_failed`, 1 `input_required`; delivered to ntfy + Telegram (rows 9, 9b). Finding: one API outage → 6 `run_failed` in 7 s from parallel sessions — collapsed since v1.6.1 |
-| Codex | `~/.codex/config.toml` `[[hooks.…]]` | global | finished (with duration) | `[x]` 2026-08-21 → 09-02: 70 `run_completed`, all with duration, 62 `skipped_short`; delivered to ntfy + Telegram (row 10) |
-| OpenCode | plugin in `~/.config/opencode/plugin/` | global | finished (with duration), failed, permission asked — exactly one push per turn | `[x]` events 2026-08-21 → 09-02 on OpenCode 1.18.26: 415 `run_completed`, 24 `run_failed`, 36 `permission_required`, all delivered. **"Exactly one push per turn" failed:** 24 same-second doubles (~6% of turns, same session and project) and 0 short-turn skips (no duration). Fixed in v1.6.1 (per-session idle dedupe, `--duration` + `--min-duration 60`). Fixed plugin, 2026-09-03: `[x]` short turns (7 s, 9 s, 51 s → one `skipped_short` each, no push), `[x]` 62 s turn → one delivered push with `in 1m02s`, no duplicate (row 11 passed). The 1.7.0 plugin changed again (re-sent prompts are ignored): `[ ]` re-verify, row 44 |
-| Gemini CLI | `~/.gemini/settings.json` `AfterAgent` | global | finished only — Gemini exposes no failure event | `[ ]` installed, no events in the 7 days before 2026-09-02 (not used) |
-| Kimi Code | `~/.kimi-code/config.toml` `[[hooks]]` | global | finished (with duration), failed | `[x]` 2026-08-26/27: 5 `run_completed` with duration, 4 `skipped_short`, 1 `run_failed`; delivered to ntfy + Telegram |
-| Qwen Code | `~/.qwen/settings.json` hooks | global | finished (with duration), failed; hooks are async, so the end of a turn never waits on the network | `[ ]` installed, no events in the 7 days before 2026-09-02 (not used) |
-| Cursor | `.cursor/rules/agentbell.mdc` | project | best-effort: the agent calls the CLI on finish / needs-input / failure | [ ] |
-| Windsurf | `.windsurf/rules/agentbell.md` + legacy `.mdc` | project | best-effort; on a current (Devin) build the `.md` is the file that fires | [ ] |
-| Cline | `.clinerules/agentbell.md` (or a marked block in an existing single `.clinerules` file) | project | best-effort | [ ] |
-| Continue | `.continue/rules/agentbell.md` | project | best-effort | [ ] |
-| Zed | `.rules` block | project | best-effort; if the repo already had a `.rules`, check its own content survived | [ ] |
-| Aider | `AGENTS.md` block | project | best-effort; check a legacy OpenCode `AGENTS.md` block is not counted as Aider's | [ ] |
+| Claude Code | `~/.claude/settings.json` hooks | global | finished (with duration), failed, needs-input; since 1.7.0 also a permission dialog (`permission_prompt`, procedure in row 35) | `[x]` 2026-08-20 → 09-02, WSL2: 242 `run_completed` (223 with duration), 181 `skipped_short`, 43 `run_failed`, 1 `input_required`; delivered to ntfy + Telegram (rows 9, 9b). Finding: one API outage → 6 `run_failed` in 7 s from parallel sessions — collapsed since v1.6.1; `[reported]` testing confirmed 2026-12-05 |
+| Codex | `~/.codex/config.toml` `[[hooks.…]]` | global | finished (with duration) | `[x]` 2026-08-21 → 09-02: 70 `run_completed`, all with duration, 62 `skipped_short`; delivered to ntfy + Telegram (row 10); `[reported]` testing confirmed 2026-12-05 |
+| OpenCode | plugin in `~/.config/opencode/plugin/` | global | finished (with duration), failed, permission asked — exactly one push per turn | `[x]` events 2026-08-21 → 09-02 on OpenCode 1.18.26: 415 `run_completed`, 24 `run_failed`, 36 `permission_required`, all delivered. **"Exactly one push per turn" failed:** 24 same-second doubles (~6% of turns, same session and project) and 0 short-turn skips (no duration). Fixed in v1.6.1 (per-session idle dedupe, `--duration` + `--min-duration 60`). Fixed plugin, 2026-09-03: `[x]` short turns (7 s, 9 s, 51 s → one `skipped_short` each, no push), `[x]` 62 s turn → one delivered push with `in 1m02s`, no duplicate (row 11 passed). The 1.7.0 plugin changed again (re-sent prompts are ignored). `[reported]` ongoing OpenCode use confirmed 2026-12-05; host version unspecified |
+| Gemini CLI | `~/.gemini/settings.json` `AfterAgent` | global | finished only — Gemini exposes no failure event | `[reported]` tested; the earlier 2026-09-02 snapshot had no events in the preceding seven days |
+| Kimi Code | `~/.kimi-code/config.toml` `[[hooks]]` | global | finished (with duration), failed | `[x]` 2026-08-26/27: 5 `run_completed` with duration, 4 `skipped_short`, 1 `run_failed`; delivered to ntfy + Telegram; `[reported]` testing confirmed 2026-12-05 |
+| Qwen Code | `~/.qwen/settings.json` hooks | global | finished (with duration), failed; hooks are async, so the end of a turn never waits on the network | `[reported]` tested; the earlier 2026-09-02 snapshot had no events in the preceding seven days |
+| Cursor | `.cursor/rules/agentbell.mdc` | project | best-effort: the agent calls the CLI on finish / needs-input / failure | `[reported]` tested |
+| Windsurf | `.windsurf/rules/agentbell.md` + legacy `.mdc` | project | best-effort; on a current (Devin) build the `.md` is the file that fires | `[reported]` tested |
+| Cline | `.clinerules/agentbell.md` (or a marked block in an existing single `.clinerules` file) | project | best-effort | `[reported]` tested |
+| Continue | `.continue/rules/agentbell.md` | project | best-effort | `[reported]` tested |
+| Zed | `.rules` block | project | best-effort; if the repo already had a `.rules`, check its own content survived | `[reported]` tested |
+| Aider | `AGENTS.md` block | project | best-effort; check a legacy OpenCode `AGENTS.md` block is not counted as Aider's | `[reported]` tested |
 
-Evidence for the ticked rows: `agentbell history --json` on the maintainer's
+Evidence for the historical `[x]` results: `agentbell history --json` on the maintainer's
 WSL2 machine (2026-08-20 → 2026-09-02, 1,339 records), summarized per agent
 and event; topic names and message contents are not retained here. Delivery
 means the record lists both channels as delivered; the phone subscription
