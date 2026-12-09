@@ -48,23 +48,30 @@ Until the command is on your PATH, use `py -m agentbell` in place of `agentbell`
 
 </details>
 
-## 60-second setup
+## First notification
 
 ```bash
 agentbell init
 ```
 
-The wizard sets up your server and random topic, offers agent hooks, optional Telegram and quiet hours, then sends a test push.
+That command is the setup wizard. It asks for your ntfy server and a random topic, offers to install agent hooks, and can set up Telegram and quiet hours. It then sends a test push.
 
-1. Subscribe in the ntfy app to **both topics printed by the wizard**: your main topic and its `-responses` topic for answers.
-2. Check delivery and tap **Approve** on the question:
+1. In the ntfy app, subscribe to **both** names the wizard prints: the main topic, and the same name with `-responses` on the end. Approval answers only arrive on the second topic.
+2. When the wizard offers hooks, accept the agent you actually use. Afterwards, the same step is:
+
+   ```bash
+   agentbell hooks install claude
+   ```
+
+   Use `codex`, `opencode`, `kimi`, `cursor` or another name from the [agent table](#agents). `cursor` and the other rule-file agents are written into the current project, so run that command inside the repository you want covered.
+3. Check the phone, and tap **Approve** on the question:
 
    ```bash
    agentbell test
    agentbell ask "Did this reach my phone?" --timeout 60
    ```
 
-3. Finish a turn in your agent. Successful turns measured at under 60 seconds stay silent; `agentbell history --limit 10` shows why.
+4. Finish a turn in that agent. A successful turn measured at under 60 seconds stays silent. `agentbell history --limit 10` shows why a push was skipped.
 
 For deployment scripts, check **`approved: true`** in the [JSON result](#gating-a-script-on-an-approval): exit 0 also includes free-text answers.
 
@@ -114,7 +121,7 @@ All twelve integrations have been manually tested by the maintainer. [FIELD_TEST
 
 **Global hooks** (the first six) apply in every repository. They are deterministic lifecycle hooks: the agent host runs them, and the model has no say in it.
 
-**Rule-file agents** (the last six) have no hook agentbell uses. For each of them, agentbell writes an instruction telling the agent to call `agentbell hook …` when it finishes, needs input or fails. This works only as well as the model follows the rule. It is also **per project**. `hooks install cursor` writes into the current directory, or into `--project <dir>`, and nowhere else, so run it once in every repository you want covered. `agentbell init` wires these agents only in the directory you run it from.
+**Rule-file agents** (the last six) are installed as instructions, not as host hooks. agentbell writes a rule telling the agent to call `agentbell hook …` when it finishes, needs input or fails. This works only as well as the model follows the rule. It is also **per project**. `hooks install cursor` writes into the current directory, or into `--project <dir>`, and nowhere else, so run it once in every repository you want covered. `agentbell init` wires these agents only in the directory you run it from. Cursor now has its own `hooks.json`, and this version of agentbell does not install it.
 
 Details that apply to the hooks:
 
@@ -127,7 +134,7 @@ Reference copies of what the installers write are in [examples/](https://github.
 
 ### Any other agent
 
-Any agent that can run a shell command or use an MCP server can use agentbell:
+Grok's CLI is not one of the twelve installers. Any agent that can run a shell command or use an MCP server can still use agentbell:
 
 ```bash
 agentbell integrate               # prints a self-integration guide; changes nothing
@@ -165,7 +172,14 @@ Only an explicit yes approves. Free text exits 0 so that an agent can use the an
 
 To type an answer, send a message to `<topic>-responses` in the ntfy app, or write in the Telegram bot chat.
 
-**Which question a reply answers.** A button always answers its own question. So do a typed `APPROVED <id>` / `DENIED <id>` and Telegram's Reply on the question. A typed reply that names no question is used only when exactly one approval question can still be on the phone. A question counts while its `ask` is still waiting (its process holds a lock on the question's marker file). One that ended without an answer on that channel (its timeout ran out, its send timed out, it was killed, or it was answered on the other channel) counts for 60 seconds after it ended. One the server rejected (an HTTP 4xx error, or Telegram's `ok: false`) never reached the phone and does not count; after a server error or a timeout it may have, and it counts. What counts is judged at the moment the reply was sent: a reply that reaches agentbell more than 30 seconds after it was sent (after a lost connection, or from a Telegram bot that was down) is refused, and a clock difference between your machine and the server does not change that. "Sent" means when the server received it: a reply typed while the phone was offline is judged when it arrives, and can reach an ask that is by then the only one open. With two questions that count, or when the only one has already ended, agentbell refuses the reply and does not guess. It sends a notice on the same channel ("Reply not used" on ntfy; the Telegram bot sends at most one per reason a minute) and records `stale_answer` in `history`. Use the buttons, Telegram's Reply or `APPROVED <id>` / `DENIED <id>` in that case.
+**Which question a reply answers.** A button, a typed `APPROVED <id>` / `DENIED <id>`, and Telegram's Reply always answer that one question. A typed reply with no id is used only when exactly one question can still be on the phone. With two, or when that one has already ended, agentbell refuses the reply, sends "Reply not used", and records `stale_answer`. Use the buttons in that case.
+
+<details>
+<summary>When a typed reply with no id still counts</summary>
+
+A question counts while its `ask` is still waiting (its process holds a lock on the question's marker file). One that ended without an answer on that channel (its timeout ran out, its send timed out, it was killed, or it was answered on the other channel) counts for 60 seconds after it ended. One the server rejected (an HTTP 4xx error, or Telegram's `ok: false`) never reached the phone and does not count; after a server error or a timeout it may have, and it counts. What counts is judged at the moment the reply was sent: a reply that reaches agentbell more than 30 seconds after it was sent (after a lost connection, or from a Telegram bot that was down) is refused, and a clock difference between your machine and the server does not change that. "Sent" means when the server received it: a reply typed while the phone was offline is judged when it arrives, and can reach an ask that is by then the only one open. The Telegram bot sends at most one "Reply not used" notice per reason a minute.
+
+</details>
 
 ### Gating a script on an approval
 
@@ -395,7 +409,8 @@ agentbell is in beta. The maintainer has manually tested all twelve supported ag
 - Rule-file agents are best effort and per project. The model can skip the rule.
 - Zed's agent reads only the first project instruction file it finds, and `.rules` is first in its list, ahead of `AGENTS.md` and `CLAUDE.md` ([Zed docs](https://zed.dev/docs/ai/instructions)). In a repository without a `.rules` file, `hooks install zed` creates one, and Zed then ignores those other files there.
 - Codex and Gemini CLI push no failures: agentbell wires no failure hook for Codex, and Gemini CLI has no failure event. Gemini CLI turns carry no duration, so every turn pushes.
-- Among the hook agents, only Claude Code (needs input, permission dialog) and OpenCode (permission asked) push when the agent is waiting for you. The rule-file agents do so only when the model follows the rule.
+- Among the hook agents, only Claude Code (needs input, permission dialog) and OpenCode (permission asked) push when the agent is waiting for you. The rule-file agents do so only when the model follows the rule. Claude Code's permission hook is `permission_prompt`, which current Claude Code runs after the prompt has waited about six seconds. Kimi Code can report a permission wait too, and this installer does not subscribe to that event.
+- OpenCode's plugin understands the 1.x events and the 2.x events (`session.execution.succeeded`, `session.execution.failed`, `permission.asked`). Phone delivery is recorded for OpenCode 1.18.26. The maintainer report of 2026-12-05 confirms later use and does not name that host's generation.
 - A timed-out send may still have reached the server, so a retry can very rarely produce a duplicate push.
 - The queue and deferred pushes live on this machine only. Deferred pushes go out with the next activity, not exactly at the end of the window.
 - `bot install-service` is not available on Windows. Run `agentbell bot` in a terminal there instead.
