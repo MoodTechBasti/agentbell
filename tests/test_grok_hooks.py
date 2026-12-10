@@ -47,8 +47,9 @@ class TestGrokHooks(_CursorCase):
             self.assertEqual(an.grok_hooks_path(), os.path.join(self.tmp, "other", "hooks", "agentbell.json"))
         self.assertEqual(an.AGENT_LABELS["grok"], "Grok CLI")
         self.assertEqual(len(an._grok_imported_hook_paths(self.project)), 6)
-        self.assertEqual(an._grok_imported_hook_paths(None),
-                         an._grok_imported_hook_paths(os.path.realpath(self.project)))
+        with patch.object(an.os, "getcwd", return_value=self.project):
+            self.assertEqual(an._grok_imported_hook_paths(None),
+                             an._grok_imported_hook_paths(self.project))
         for agent in ("claude", "cursor"):
             self.assertLess(an.AGENTS.index(agent), an.AGENTS.index("grok"))
 
