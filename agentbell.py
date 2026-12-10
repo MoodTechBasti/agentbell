@@ -214,6 +214,7 @@ AGENT_LABELS = {
     "qwen-code": "Qwen Code",
     "opencode": "OpenCode",
     "cursor": "Cursor",
+    "grok": "Grok CLI",
     "windsurf": "Windsurf",
     "cline": "Cline",
     "continue": "Continue",
@@ -3836,6 +3837,9 @@ WINDOWS_HOOK_SHELLS = {
     "codex": "powershell",
     "qwen-code": "powershell",
     "cursor": "powershell",
+    # Grok 1.0.100 detects PowerShell/Git Bash/cmd. It adds PowerShell's
+    # call operator to an opening quoted executable followed by arguments.
+    "grok": "cmd",
 }
 _WINDOWS_BARE_ARG = re.compile(r"[\w.:/~-]+$")      # \w: C:/Users/Jörg runs bare too
 
@@ -5825,6 +5829,92 @@ def _opencode_result(project, add):
             "refused": legacy["refused"], "notes": legacy["notes"]}
 
 
+def grok_home_dir():
+    return os.environ.get("GROK_HOME") or os.path.join(_home(), ".grok")
+
+
+def grok_hooks_path():
+    return os.path.join(grok_home_dir(), "hooks", "agentbell.json")
+
+
+def grok_event_hooks():
+    # Grok 1.0.100's embedded hooks guide: matcher groups, seconds, no async.
+    # Its default 5s timeout is shorter than our shared 6s send budget.
+    hooks = {}
+    for event, kind, suffix in (
+            ("UserPromptSubmit", "started", " --silent"),
+            ("Stop", "run_completed", f" --min-duration {HOOK_MIN_DURATION}"),
+            ("StopFailure", "run_failed", ""),
+            ("Notification", "permission_required", "")):
+        group = {"hooks": [{"type": "command", "timeout": 10,
+                            "command": _hook_command(kind, "grok") + suffix}]}
+        if event == "Notification":
+            group["matcher"] = "permission_prompt"
+        hooks[event] = [group]
+    return hooks
+
+
+def _grok_imported_hook_paths(project):
+    # Grok also loads settings.local.json globally, and vendor hooks between
+    # a repository root and the launch directory. Check both Cursor shapes:
+    # flat entries can be enabled by Grok's cursor_hook_entries feature.
+    import tempfile
+    proj = os.path.abspath(_project_dir(project))
+    ancestors, parent = [proj], proj
+    boundaries = {os.path.abspath(_home()), os.path.abspath(tempfile.gettempdir()),
+                  os.path.abspath(os.sep), "/tmp", "/var/tmp"}
+    while not os.path.exists(os.path.join(parent, ".git")):
+        above = os.path.dirname(parent)
+        if above == parent or above in boundaries:
+            ancestors = [proj]
+            break
+        ancestors.append(above)
+        parent = above
+    paths = []
+    for root in [_home()] + ancestors:
+        paths.extend(("claude", os.path.join(root, ".claude", filename))
+                     for filename in ("settings.json", "settings.local.json"))
+        paths.append(("cursor", os.path.join(root, ".cursor", "hooks.json")))
+    return list(dict.fromkeys(paths))
+
+
+def _grok_imported_hook_conflicts(project=None):
+    # Conservative even if compatibility is currently disabled: enabling it
+    # later must not silently activate an unguarded second notification source.
+    conflicts = []
+    for agent, path in _grok_imported_hook_paths(project):
+        try:
+            data = _read_json_object(path)
+        except (OSError, ValueError):
+            continue
+        hooks = data.get("hooks")
+        entries = [entry for _event, _group, entry in _iter_json_hooks(hooks)]
+        if agent == "cursor":
+            entries.extend(entry for _event, entry in _iter_flat_json_hooks(hooks))
+        for entry in entries:
+            command = entry.get("command") if isinstance(entry, dict) else None
+            if (isinstance(command, str) and _OUR_HOOK_RE.search(command)
+                    and not _command_has_hook_guard(command, agent, b"_running_under_grok_host")):
+                conflicts.append(path)
+                break
+    return conflicts
+
+
+def _grok_result(project, add):
+    path = grok_hooks_path()
+    if add:
+        conflicts = _grok_imported_hook_conflicts(project)
+        if conflicts:
+            return {"agent": "grok", "changed": False, "path": path, "refused": True,
+                    "notes": ["grok: Claude/Cursor hooks that Grok can import run an older "
+                              "or unguarded agentbell: " + ", ".join(conflicts)
+                              + ". Update those launchers/hooks before installing Grok hooks."]}
+    result = _json_hooks_install("grok", path, grok_event_hooks(), add)
+    if not add and result["changed"] and _read_json_object(path) == {}:
+        os.unlink(path)       # dedicated file; foreign hooks/keys always survive
+    return result
+
+
 def cursor_hooks_path():
     """Cursor user hooks config: ~/.cursor/hooks.json (version 1, flat event arrays)."""
     return os.path.join(_home(), ".cursor", "hooks.json")
@@ -6160,7 +6250,7 @@ def _cursor_result(project, add, clean_legacy_rule=True):
 
 
 AGENTS = ["claude", "codex", "gemini", "kimi", "qwen-code",
-          "opencode", "cursor", "windsurf", "cline", "continue", "zed", "aider"]
+          "opencode", "cursor", "grok", "windsurf", "cline", "continue", "zed", "aider"]
 
 # Each supported agent: how to detect it, where its hooks live, how to
 # install/uninstall them and how to check current status. install_hooks(),
@@ -6225,6 +6315,13 @@ AGENT_SPECS = {
         "install": _cursor_result,
         "uninstall_global": lambda: _cursor_result(None, False, clean_legacy_rule=False),
         "status": lambda project: _file_contains_our_hook(cursor_hooks_path()),
+    },
+    "grok": {
+        "scope": "global", "kind": "file", "reliability": "hook",
+        "detect": lambda: _detect_bins_paths(("grok",), (grok_home_dir(),)),
+        "path": lambda project: grok_hooks_path(),
+        "install": _grok_result,
+        "status": lambda project: _file_contains_our_hook(grok_hooks_path()),
     },
     "windsurf": {
         "scope": "project", "kind": "file", "reliability": "rule",
@@ -6437,7 +6534,7 @@ def hooks_status(project=None):
         status = "installed" if installed else "not installed"
         if agent in ("codex", "kimi") and _toml_hooks_state(agent) == "stale":
             status = "update needed"
-        if ((agent in ("claude", "gemini", "qwen-code", "cursor") and _has_user_wrapped_hook(path))
+        if ((agent in ("claude", "gemini", "qwen-code", "cursor", "grok") and _has_user_wrapped_hook(path))
                 or (agent in ("codex", "kimi") and _toml_hooks_state(agent) == "wrapper")):
             status = "user wrapper"
         if (agent == "cursor" and status != "user wrapper"
@@ -8950,6 +9047,13 @@ def doctor_checks(cfg, send=False):
             + ", ".join(cursor_claude_conflicts)
             + " runs an older or unguarded agentbell hook that would double-notify",
             "agentbell hooks install claude"))
+    grok_present = "grok" in installed_hooks or AGENT_SPECS["grok"]["detect"]()
+    grok_conflicts = _grok_imported_hook_conflicts() if grok_present else []
+    if grok_conflicts:
+        checks.append(_check(
+            WARN, "grok hooks", "Grok can import older or unguarded agentbell hooks from "
+            + ", ".join(grok_conflicts),
+            "update the listed Claude/Cursor hooks and launchers, then: agentbell hooks install grok"))
     if missing:
         checks.append(_check(WARN, "agent hooks",
                              ("found but not wired up: " if installed_hooks
@@ -10128,6 +10232,11 @@ def _cursor_turn_ids(payload):
     return (fallback or None), False
 
 
+def _running_under_grok_host():
+    """Grok injects both keys into every native or imported hook process."""
+    return "GROK_HOOK_EVENT" in os.environ and "GROK_SESSION_ID" in os.environ
+
+
 def _running_under_cursor_host(payload, raw=""):
     """True when Cursor's hook executor ran a hook imported from Claude settings.
 
@@ -10261,10 +10370,18 @@ def cmd_hook(args):
         _LAST_HOOK_RAW.clear()
         payload = read_hook_payload()
         raw_stdin = _LAST_HOOK_RAW.pop("text", "")
+        if args.agent in ("claude", "cursor") and not args.force and _running_under_grok_host():
+            raise SystemExit(0)
         if args.agent == "claude" and not args.force and _running_under_cursor_host(payload, raw_stdin):
             raise SystemExit(0)
         hook_cwd = _hook_cwd(args, payload)
         session_id = _hook_session(payload)
+        if args.agent == "grok" and event == "run_completed" and isinstance(payload, dict):
+            reason = payload.get("reason")
+            if isinstance(reason, str) and reason and reason != "end_turn":
+                read_start_marker(args.agent, session_id=session_id,
+                                  cwd=None if session_id else hook_cwd)
+                raise SystemExit(0)
         extra = {}
         if args.agent == "cursor":
             turn_key, has_turn = _cursor_turn_ids(payload)

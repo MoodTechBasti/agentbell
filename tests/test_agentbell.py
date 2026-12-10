@@ -63,7 +63,7 @@ HAS_TOMLLIB = sys.version_info >= (3, 11)
 # Env vars that move a location agentbell (or `python -m site`, `pipx`) reads
 # away from the home dir. Unset, each one falls back to a path under HOME.
 _HOME_OVERRIDES = ("XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_BIN_HOME",
-                   "KIMI_CODE_HOME", "QWEN_HOME", "PYTHONUSERBASE", "PIPX_HOME",
+                   "KIMI_CODE_HOME", "GROK_HOME", "QWEN_HOME", "PYTHONUSERBASE", "PIPX_HOME",
                    "PIPX_BIN_DIR")
 
 
@@ -1707,7 +1707,7 @@ class TestHooks(unittest.TestCase):
     def test_hooks_status_lists_all_agents(self):
         agents = [a for a, status, path, _ in an.hooks_status()]
         self.assertEqual(agents, an.AGENTS)
-        self.assertEqual(len(agents), 12)
+        self.assertEqual(len(agents), 13)
 
     def test_hooks_status_labels_hook_and_rule_reliability(self):
         reliability = {agent: kind for agent, _, _, kind in an.hooks_status()}
@@ -1718,7 +1718,7 @@ class TestHooks(unittest.TestCase):
 
     def test_unknown_agent_rejected(self):
         with self.assertRaises(SystemExit):
-            an.install_hooks("grok")
+            an.install_hooks("unknown-agent")
 
     def test_aider_status_not_fooled_by_opencode_legacy_block(self):
         """The legacy v1.3 opencode AGENTS.md block must not mark aider installed."""
