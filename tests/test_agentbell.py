@@ -1272,9 +1272,10 @@ class TestHooks(unittest.TestCase):
             data = tomllib.load(fh)
         self.assertEqual(data["models"]["model"], "kimi-k3")
         events = [h["event"] for h in data["hooks"]]
-        self.assertEqual(events, ["UserPromptSubmit", "Stop", "StopFailure"])
+        self.assertEqual(events, ["UserPromptSubmit", "Stop", "StopFailure", "PermissionRequest"])
         # only event/matcher/command/timeout are allowed - async would break the config
-        self.assertTrue(set(data["hooks"][0]) <= {"event", "matcher", "command", "timeout"})
+        for hook in data["hooks"]:
+            self.assertTrue(set(hook) <= {"event", "matcher", "command", "timeout"})
         self.assertIn("hook started --agent kimi --silent", data["hooks"][0]["command"])
         self.assertFalse(an.install_hooks("kimi")["changed"])   # idempotent
         self.assertTrue(an.install_hooks("kimi", add=False)["changed"])
@@ -3769,6 +3770,8 @@ class TestReinitKeepsSelfHostedAuth(unittest.TestCase):
             seen, stdout, _stderr = self._run(
                 path, _init_args(non_interactive=False),
                 stdin=["", "", "", "", ""])
+            self.assertIn("agentbell init\n==============", stdout)
+            self.assertNotIn("agentbell setup", stdout)
             saved = self._saved(path)
         finally:
             server.stop()

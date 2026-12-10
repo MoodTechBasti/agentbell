@@ -196,7 +196,134 @@ class TestKimiOwnershipByLocation(_Home):
         data = self.toml(path)
         if data is not None:
             self.assertEqual([hook["event"] for hook in data["hooks"]],
-                             ["UserPromptSubmit", "Stop", "StopFailure"])
+                             ["UserPromptSubmit", "Stop", "StopFailure", "PermissionRequest"])
+            for hook in data["hooks"]:
+                self.assertLessEqual(set(hook), {"event", "matcher", "command", "timeout"})
+
+    def test_old_marked_block_gains_permission_request_and_keeps_tuned_values(self):
+        path = an.kimi_config_path()
+        old_marked = (
+            'default_model = "k2"\r\n\r\n'
+            f'{an.TOML_START}\r\n'
+            '[[hooks]]\r\nevent = "UserPromptSubmit"\r\n'
+            f'command = "{BINARY} hook started --agent kimi --silent"\r\ntimeout = 10\r\n'
+            '[[hooks]]\r\nevent = "Stop"\r\n'
+            f'command = "{BINARY} hook run_completed --agent kimi --min-duration 180"\r\ntimeout = 10\r\n'
+            '[[hooks]]\r\nevent = "StopFailure"\r\n'
+            f'command = "{BINARY} hook run_failed --agent kimi"\r\ntimeout = 10\r\n'
+            f'{an.TOML_END}\r\n'
+            '# trailing comment\r\n[services]\r\nmode = "fast"\r\n'
+        )
+        self.write(path, old_marked)
+        self.assertTrue(an.install_kimi_hooks()["changed"])
+        upgraded = self.read(path)
+        self.assertNotIn(b"\n", upgraded.replace(b"\r\n", b""))
+        self.assertIn(b'event = "PermissionRequest"', upgraded)
+        self.assertIn(f'command = "{BINARY} hook permission_required --agent kimi"'.encode(), upgraded)
+        self.assertIn(b"--min-duration 180", upgraded)
+        self.assertIn(b"# trailing comment\r\n[services]\r\nmode = \"fast\"\r\n", upgraded)
+        self.assertFalse(an.install_kimi_hooks()["changed"])
+        self.assertEqual(self.read(path), upgraded)
+
+    def test_unambiguous_old_unmarked_install_adds_only_missing_permission_slot(self):
+        path = an.kimi_config_path()
+        foreign_perm = (
+            '[[hooks]]\r\nevent = "PermissionRequest"\r\n'
+            'command = "/usr/local/bin/audit-perm.sh"\r\ntimeout = 5\r\n'
+        )
+        legacy_unmarked = (
+            'default_model = "k2"\r\n# keep header comment\r\n'
+            + KIMI_USER_HOOK.replace("\n", "\r\n")
+            + foreign_perm
+            + '[[hooks]]\r\nevent = "UserPromptSubmit"\r\n'
+            f'command = "{BINARY} hook started --agent kimi --silent"\r\ntimeout = 15\r\n'
+            '[[hooks]]\r\nevent = "Stop"\r\n'
+            f'command = "{BINARY} hook run_completed --agent kimi --min-duration 240"\r\ntimeout = 20\r\n'
+            '[[hooks]]\r\nevent = "StopFailure"\r\n'
+            f'command = "{BINARY} hook run_failed --agent kimi"\r\ntimeout = 10\r\n'
+            '\r\n# section below\r\n[models]\r\nname = "kimi-k3"\r\n'
+        )
+        self.write(path, legacy_unmarked)
+        result = an.install_kimi_hooks()
+        self.assertTrue(result["changed"])
+        after = self.read(path)
+        self.assertNotIn(b"\n", after.replace(b"\r\n", b""))
+        text = after.decode("utf-8")
+        self.assertNotIn(an.TOML_START, text)
+        self.assertIn("timeout = 15\r\n", text)
+        self.assertIn("--min-duration 240", text)
+        self.assertIn("timeout = 20\r\n", text)
+        self.assertIn("/usr/local/bin/audit-perm.sh", text)
+        self.assertIn("# section below\r\n[models]\r\n", text)
+        self.assertEqual(text.count("hook permission_required --agent kimi"), 1)
+        data = self.toml(path)
+        if data is not None:
+            self.assertEqual(len(data["hooks"]), 6)
+            for hook in data["hooks"]:
+                self.assertLessEqual(set(hook), {"event", "matcher", "command", "timeout"})
+        # Repeat is byte-identical
+        self.assertFalse(an.install_kimi_hooks()["changed"])
+        self.assertEqual(self.read(path), after)
+        # Uninstall removes only agentbell's 4 lifecycle tables and preserves foreign tables/comments
+        removed = an.uninstall_kimi_hooks()
+        self.assertTrue(removed["changed"])
+        left = self.read(path).decode("utf-8")
+        self.assertIn("audit-perm.sh", left)
+        self.assertIn("PreToolUse", left)
+        self.assertIn("# keep header comment", left)
+        self.assertIn("# section below", left)
+        self.assertNotIn("hook permission_required --agent kimi", left)
+        self.assertNotIn("hook run_completed --agent kimi", left)
+
+    def test_ambiguous_unmarked_or_stray_marker_kimi_tables_refuse_and_exit_1(self):
+        path = an.kimi_config_path()
+        partial_one = (
+            '[[hooks]]\nevent = "Stop"\n'
+            f'command = "{BINARY} hook run_completed --agent kimi --min-duration 60"\ntimeout = 10\n'
+        )
+        duplicate_stop = (
+            '[[hooks]]\nevent = "UserPromptSubmit"\n'
+            f'command = "{BINARY} hook started --agent kimi --silent"\ntimeout = 10\n'
+            + partial_one + partial_one
+            + '[[hooks]]\nevent = "StopFailure"\n'
+            f'command = "{BINARY} hook run_failed --agent kimi"\ntimeout = 10\n'
+        )
+        clashing_user_perm = (
+            '[[hooks]]\nevent = "UserPromptSubmit"\n'
+            f'command = "{BINARY} hook started --agent kimi --silent"\ntimeout = 10\n'
+            + partial_one
+            + '[[hooks]]\nevent = "StopFailure"\n'
+            f'command = "{BINARY} hook run_failed --agent kimi"\ntimeout = 10\n'
+            '[[hooks]]\nevent = "PermissionRequest"\nmatcher = "Shell"\n'
+            f'command = "{BINARY} hook permission_required --agent kimi"\ntimeout = 10\n'
+        )
+        stray_marker = f'default_model = "k2"\n{an.TOML_START}\n' + partial_one
+        for label, original in (("partial", partial_one),
+                                ("duplicate", duplicate_stop),
+                                ("user_perm", clashing_user_perm),
+                                ("stray_marker", stray_marker)):
+            with self.subTest(label):
+                self.write(path, original)
+                code, _out = self.hooks_cli("install", "kimi")
+                self.assertEqual(code, 1)
+                self.assertEqual(self.read(path).decode("utf-8"), original)
+
+    def test_windows_spaced_path_kimi_permission_command(self):
+        argv = ["C:\\Users\\Jo Do\\Scripts\\agentbell.exe"]
+        with unittest.mock.patch.object(an, "agentbell_command", lambda: argv), \
+                unittest.mock.patch.object(an.os, "name", "nt"):
+            block = an.kimi_hooks_block()
+        self.assertIn(
+            'command = "\\"C:/Users/Jo Do/Scripts/agentbell.exe\\" '
+            'hook permission_required --agent kimi"',
+            block,
+        )
+        if tomllib is not None:
+            parsed = tomllib.loads(block)
+            self.assertEqual([h["event"] for h in parsed["hooks"]],
+                             ["UserPromptSubmit", "Stop", "StopFailure", "PermissionRequest"])
+            for h in parsed["hooks"]:
+                self.assertTrue(an._is_our_hook_command(h["command"]), h["command"])
 
     def test_a_wrapper_is_a_user_wrapper_and_gets_no_second_hook(self):
         path = an.kimi_config_path()
