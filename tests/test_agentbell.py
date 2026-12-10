@@ -1123,15 +1123,26 @@ class TestHooks(unittest.TestCase):
         self.assertIn(an.TOML_START, text)                # hooks are installed anyway
         self.assertTrue(any("/hooks" in n for n in result["notes"]), result["notes"])
 
-    def test_cursor_rule(self):
+    def test_cursor_hooks_and_legacy_rule_cleanup(self):
         project = os.path.join(self.tmp, "proj")
-        os.makedirs(project)
+        legacy = os.path.join(project, ".cursor", "rules", "agentbell.mdc")
+        os.makedirs(os.path.dirname(legacy))
+        with open(legacy, "w", encoding="utf-8") as fh:
+            fh.write(an.CURSOR_RULE)
         result = an.install_hooks("cursor", project=project)
         self.assertTrue(result["changed"])
-        path = os.path.join(project, ".cursor", "rules", "agentbell.mdc")
-        self.assertTrue(os.path.exists(path))
+        self.assertEqual(result["path"], an.cursor_hooks_path())
+        self.assertTrue(os.path.exists(an.cursor_hooks_path()))
+        self.assertFalse(os.path.exists(legacy))
+        with open(an.cursor_hooks_path(), encoding="utf-8") as fh:
+            data = json.load(fh)
+        self.assertEqual(data["version"], 1)
+        self.assertIn("beforeSubmitPrompt", data["hooks"])
+        self.assertIn("stop", data["hooks"])
         an.install_hooks("cursor", project=project, add=False)
-        self.assertFalse(os.path.exists(path))
+        with open(an.cursor_hooks_path(), encoding="utf-8") as fh:
+            after = json.load(fh)
+        self.assertEqual(after, {"version": 1, "hooks": {}})
 
     def test_opencode_plugin_install_and_remove(self):
         project = os.path.join(self.tmp, "proj2")
@@ -1700,9 +1711,9 @@ class TestHooks(unittest.TestCase):
 
     def test_hooks_status_labels_hook_and_rule_reliability(self):
         reliability = {agent: kind for agent, _, _, kind in an.hooks_status()}
-        for agent in ("claude", "codex", "gemini", "kimi", "qwen-code", "opencode"):
+        for agent in ("claude", "codex", "gemini", "kimi", "qwen-code", "opencode", "cursor"):
             self.assertEqual(reliability[agent], "hook")
-        for agent in ("cursor", "windsurf", "cline", "continue", "zed", "aider"):
+        for agent in ("windsurf", "cline", "continue", "zed", "aider"):
             self.assertEqual(reliability[agent], "rule")
 
     def test_unknown_agent_rejected(self):
@@ -3519,7 +3530,7 @@ class TestPurge(unittest.TestCase):
 
     def test_cursor_rule_removed(self):
         rule = os.path.join(self.project, ".cursor", "rules", "agentbell.mdc")
-        self._write(rule, "---\nalwaysApply: true\n---\n# agentbell\nnotify the user\n")
+        self._write(rule, an.CURSOR_RULE)
         report = an.purge_report(project=self.project)
         entry = next(e for e in report["entries"] if "agentbell.mdc" in e["label"])
         self.assertTrue(entry["apply"]())
@@ -4443,18 +4454,9 @@ class TestAuditRegressions(unittest.TestCase):
         an.validate_topic("x" * an.MAX_TOPIC_LEN + an.RESPONSE_SUFFIX)  # must not raise
 
     def test_cursor_rule_starts_with_its_frontmatter(self):
-        tmp = tempfile.mkdtemp()
-        try:
-            result = an.install_hooks("cursor", project=tmp)
-            with open(result["path"]) as fh:
-                text = fh.read()
-            self.assertTrue(text.startswith("---\n"), "a .mdc rule must start with frontmatter")
-            self.assertIn('description: "', text)          # colon must be quoted
-            self.assertFalse(an.install_hooks("cursor", project=tmp)["changed"])
-            an.install_hooks("cursor", project=tmp, add=False)
-            self.assertFalse(os.path.exists(result["path"]))
-        finally:
-            shutil.rmtree(tmp)
+        self.assertTrue(an.CURSOR_RULE.startswith("---\n"),
+                        "a .mdc rule must start with frontmatter")
+        self.assertIn('description: "', an.CURSOR_RULE)    # colon must be quoted
 
     def _clear_queue(self):
         for name in os.listdir(an.queue_dir()) if os.path.isdir(an.queue_dir()) else []:

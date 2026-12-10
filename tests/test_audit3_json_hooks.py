@@ -350,7 +350,8 @@ class TestTunedMinDuration(_HomeCase):
 
     def test_reinstall_keeps_it_for_every_agent_that_writes_it(self):
         agents = {"claude": an.claude_settings_path, "qwen-code": an.qwen_settings_path,
-                  "codex": an.codex_config_path, "kimi": an.kimi_config_path}
+                  "codex": an.codex_config_path, "kimi": an.kimi_config_path,
+                  "cursor": an.cursor_hooks_path}
         for agent, where in agents.items():
             an.install_hooks(agent)
             self._tune(where(), 300)
@@ -435,13 +436,14 @@ class TestInstallReport(_HomeCase):
         self.assertIn("agentbell: hooks for gemini not changed:", err.getvalue())
 
     def test_next_steps_do_not_promise_every_repo_for_rule_files(self):
-        # N6: cursor/windsurf/... get a rule file in the current repo only
+        # N6: windsurf/cline/... get a rule file in the current repo only;
+        # cursor now uses global ~/.cursor/hooks.json like claude.
         cfg = an.Config(data=an.default_config(), path=os.path.join(self.tmp, "c.json"))
-        with unittest.mock.patch.object(an, "find_agents", lambda: ["claude", "cursor"]):
+        with unittest.mock.patch.object(an, "find_agents", lambda: ["claude", "windsurf"]):
             _code, out, _err = self._run(an.print_next_steps, cfg)
         self.assertNotIn("every repo", out)
-        self.assertIn("cursor: a rule file in the current repo only", out)
-        with unittest.mock.patch.object(an, "find_agents", lambda: ["claude"]):
+        self.assertIn("windsurf: a rule file in the current repo only", out)
+        with unittest.mock.patch.object(an, "find_agents", lambda: ["claude", "cursor"]):
             _code, out, _err = self._run(an.print_next_steps, cfg)
         self.assertNotIn("rule file", out)
 
