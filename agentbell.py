@@ -4352,11 +4352,11 @@ def _codex_permission_hook():
     ]) + "\n"
 
 
-def codex_hooks_block():
+def codex_hooks_block(permission=True):
     binary = _hook_prefix("codex")
     started = f"{binary} hook started --agent codex --silent"
     done = f"{binary} hook run_completed --agent codex --min-duration {HOOK_MIN_DURATION}"
-    return "\n".join([
+    lines = [
         TOML_START,
         # start marker per turn -> the completion push can report the duration
         # (and stay quiet for turns you were present for)
@@ -4365,19 +4365,30 @@ def codex_hooks_block():
         'type = "command"',
         f"command = {toml_string(started)}",
         "async = true",
-        _codex_permission_hook().rstrip("\n"),
+    ]
+    if permission:
+        lines.append(_codex_permission_hook().rstrip("\n"))
+    lines += [
         "[[hooks.Stop]]",
         "[[hooks.Stop.hooks]]",
         'type = "command"',
         f"command = {toml_string(done)}",
         "async = true",
         TOML_END,
-    ]) + "\n"
+    ]
+    return "\n".join(lines) + "\n"
 
 
 def _codex_trust_note():
     return ("codex: open /hooks and trust the agentbell hook commands; "
             "agentbell never writes [hooks.state]")
+
+
+def _permission_hook_skipped_note(clash):
+    return (f"codex: your config already has `{clash}`, so agentbell's "
+            "[[hooks.PermissionRequest]] hook was not added - it would make the "
+            "config invalid TOML. Move those hooks into [[hooks.PermissionRequest]] "
+            f"tables, then run: {PROG} hooks install codex")
 
 
 def _codex_before_first_table(text):
@@ -4887,6 +4898,40 @@ def _unmarked_hooks_note(agent, state):
             "are not duplicated")
 
 
+def _outside_markers(text):
+    """`text` with the span from the start marker through the end marker gone.
+
+    Used to tell a hook the user already has outside our marked block from
+    the copy inside it, which a rebuild replaces.
+    """
+    if TOML_START not in text or TOML_END not in text:
+        return text
+    start = text.index(TOML_START)
+    end = text.index(TOML_END) + len(TOML_END)
+    return text[:start] + "\n" + text[end:]
+
+
+def _toml_has_our_hook(text, path):
+    """Does a table under `path` already run an agentbell hook?
+
+    Covers a standalone `command =` line and an inline hook array
+    (`hooks = [{ type = "command", command = "..." }]`). A quoted key
+    that `_toml_key_path` cannot parse is skipped, not sliced. When
+    ownership cannot be ruled out the caller skips adding a second hook.
+    """
+    for chunk in _iter_toml_chunks(text):
+        header = _chunk_header(chunk)
+        key_path = _toml_key_path(header.strip("[]")) if header else None
+        if not key_path or key_path[:len(path)] != path:
+            continue
+        if any(_OUR_HOOK_RE.search(_toml_unquote(value))
+               for value in _toml_command_values(chunk)):
+            return True
+        if _OUR_HOOK_RE.search(chunk):
+            return True
+    return False
+
+
 def _upgrade_unmarked_codex_hooks(path, text, eol):
     """Upgrade an unambiguous unmarked two-event Codex install by appending the
     missing PermissionRequest table; repair gone paths in place. Incomplete or
@@ -4902,16 +4947,7 @@ def _upgrade_unmarked_codex_hooks(path, text, eol):
     keys = [key for _index, key in hits]
     permission_path = ("hooks", "PermissionRequest")
     permission_clash = _toml_array_clash(text, [permission_path])
-    permission_owner = False
-    for chunk in chunks:
-        header = _chunk_header(chunk)
-        key_path = _toml_key_path(header.strip("[]")) if header else ()
-        if key_path[:2] != permission_path:
-            continue
-        if any(_OUR_HOOK_RE.search(_toml_unquote(value))
-               for value in _toml_command_values(chunk)):
-            permission_owner = True
-            break
+    permission_owner = _toml_has_our_hook(text, permission_path)
     if (not permission_clash and not permission_owner
             and len(keys) == len(legacy) and set(keys) == legacy):
         def repair(match):
@@ -4967,6 +5003,24 @@ def install_codex_hooks():
                                   "skipped to avoid breaking config"]}
             block = _with_tuned_min_duration(
                 codex_hooks_block(), map(_toml_unquote, _toml_command_values(text)), "codex")
+            # Adding [[hooks.PermissionRequest]] to a config that defines that
+            # name some other way would make it invalid TOML; a second
+            # agentbell permission hook outside our markers would notify twice.
+            permission = ("hooks", "PermissionRequest")
+            clash = _toml_array_clash(text, [permission])
+            outside_owner = not clash and _toml_has_our_hook(
+                _outside_markers(text), permission)
+            if clash or outside_owner:
+                block = _with_tuned_min_duration(
+                    codex_hooks_block(permission=False),
+                    map(_toml_unquote, _toml_command_values(text)), "codex")
+            permission_notes = []
+            if clash:
+                permission_notes.append(_permission_hook_skipped_note(clash))
+            elif outside_owner:
+                permission_notes.append(
+                    "codex: kept the existing agentbell PermissionRequest hook outside "
+                    "the agentbell block; it was not added a second time")
             new_text, _present, replaced = _replace_toml_block(text, block)
             # Put back a top-level flag that is gone (or that a <=1.3.0rc1
             # install appended at EOF, into the last table). An unmarked flag
@@ -4979,8 +5033,8 @@ def install_codex_hooks():
                 _write_toml(path, new_text, eol)
                 return {"changed": True,
                         "notes": ["codex: updated the hook block (binary path, flags, "
-                                  "or a missing top-level 'features.hooks = true')",
-                                  _codex_trust_note()]}
+                                  "or a missing top-level 'features.hooks = true')"]
+                                 + permission_notes + [_codex_trust_note()]}
             # no note: the caller already says "already present"
             return {"changed": False, "notes": []}
     else:

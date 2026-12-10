@@ -246,6 +246,35 @@ class TestCodexPermissionUpgrade(_Home):
         self.assertIn('[projects."/home/u/x"]', left)
         self.assertNotIn("hook permission_required --agent codex", left)
 
+    def test_inline_permission_hook_counts_and_is_not_duplicated(self):
+        # `hooks = [{...}]` is the same array as the table form; the command
+        # scan must see it before appending a second permission hook.
+        path = an.codex_config_path()
+        prefix = an._hook_prefix("codex")
+        original = self.legacy(prefix) + (
+            "[[hooks.PermissionRequest]]\r\n"
+            'hooks = [{ type = "command", command = '
+            + an.toml_string(prefix + " hook permission_required --agent codex")
+            + ', async = true }]\r\n'
+        )
+        self.write(path, original)
+        result = an.install_codex_hooks()
+        self.assertFalse(result["changed"], result)
+        self.assertEqual(self.read(path).decode("utf-8"), original)
+
+    def test_quoted_project_key_with_escapes_does_not_break_upgrade(self):
+        # `_toml_key_path` returns None for escapes like a Windows path; the
+        # permission-owner scan must not slice that None.
+        path = an.codex_config_path()
+        prefix = an._hook_prefix("codex")
+        project_key = '[projects."C:\\\\Users\\\\o\\\\x"]\r\ntrust_level = "trusted"\r\n'
+        self.write(path, self.legacy(prefix) + project_key)
+        result = an.install_codex_hooks()
+        self.assertTrue(result["changed"], result)
+        text = self.read(path).decode("utf-8")
+        self.assertIn("hook permission_required --agent codex", text)
+        self.assertIn(project_key, text)
+
 
 @unittest.skipIf(os.name == "nt", "os.symlink requires admin or developer mode on Windows")
 class TestSymlinkedAgentsMd(_Home):
