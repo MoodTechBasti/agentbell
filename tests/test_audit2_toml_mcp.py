@@ -183,6 +183,10 @@ INLINE_CODEX = {
         '[hooks.Stop]\nx = 1\n',
     "plain [hooks.UserPromptSubmit] table":
         '[hooks.UserPromptSubmit]\nx = 1\n',
+    "plain [hooks.PermissionRequest] table":
+        '[hooks.PermissionRequest]\nx = 1\n',
+    "root dotted hooks.PermissionRequest":
+        'hooks.PermissionRequest = 1\n',
 }
 
 COMPATIBLE_CODEX = {
@@ -244,6 +248,9 @@ class TestInlineHooksAreNotBroken(_Home):
                  "`hooks.Stop = ...`"),
                 ("codex", an.codex_config_path(), INLINE_CODEX["plain [hooks.Stop] table"],
                  "`[hooks.Stop]`"),
+                ("codex", an.codex_config_path(),
+                 INLINE_CODEX["plain [hooks.PermissionRequest] table"],
+                 "`[hooks.PermissionRequest]`"),
                 ("kimi", an.kimi_config_path(), INLINE_KIMI["[hooks.state] sub-table"],
                  "`[hooks.state]`")):
             with self.subTest(clash):
