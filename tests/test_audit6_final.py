@@ -152,8 +152,9 @@ class TestClearingACredential(unittest.TestCase):
 class TestUninstallRemovesEmptyRuleFolders(unittest.TestCase):
     """DIRS: the folders agentbell's rule files sat in go when they end up empty."""
 
-    AGENTS = ("cursor", "windsurf", "continue", "cline")
+    AGENTS = ("windsurf", "continue", "cline")
     FOLDERS = (".cursor", ".windsurf", ".continue", ".clinerules")
+    ALL_LABELS = ("cursor",) + AGENTS
 
     def setUp(self):
         self.project = tempfile.mkdtemp()
@@ -161,13 +162,17 @@ class TestUninstallRemovesEmptyRuleFolders(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             for agent in self.AGENTS:
                 an.install_hooks(agent, project=self.project)
+        legacy_cursor = os.path.join(self.project, ".cursor", "rules", "agentbell.mdc")
+        os.makedirs(os.path.dirname(legacy_cursor), exist_ok=True)
+        with open(legacy_cursor, "w", encoding="utf-8") as fh:
+            fh.write(an.CURSOR_RULE)
         for folder in self.FOLDERS:
             self.assertTrue(os.path.isdir(os.path.join(self.project, folder)), folder)
 
     def _uninstall(self):
         notes = {}
         for entry in an._project_entries(self.project):
-            if entry["label"].split()[0] in self.AGENTS:
+            if entry["label"].split()[0] in self.ALL_LABELS:
                 result = entry["apply"]()
                 self.assertTrue(result["changed"], entry["label"])
                 notes[entry["label"].split()[0]] = result["notes"]
@@ -175,7 +180,7 @@ class TestUninstallRemovesEmptyRuleFolders(unittest.TestCase):
 
     def test_empty_folders_are_removed_and_reported(self):
         plan = [entry["action"] for entry in an._project_entries(self.project)
-                if entry["label"].split()[0] in self.AGENTS]
+                if entry["label"].split()[0] in self.ALL_LABELS]
         self.assertTrue(all("if that leaves them empty" in action for action in plan), plan)
         notes = self._uninstall()
         self.assertEqual(os.listdir(self.project), [])
@@ -208,8 +213,9 @@ class TestUninstallRemovesEmptyRuleFolders(unittest.TestCase):
         cursor = os.path.join(self.project, ".cursor")
         shutil.rmtree(cursor)
         os.symlink(elsewhere, cursor)
-        with contextlib.redirect_stdout(io.StringIO()):
-            an.install_hooks("cursor", project=self.project)
+        os.makedirs(os.path.join(elsewhere, "rules"), exist_ok=True)
+        with open(os.path.join(elsewhere, "rules", "agentbell.mdc"), "w", encoding="utf-8") as fh:
+            fh.write(an.CURSOR_RULE)
         notes = self._uninstall()
         self.assertEqual(notes["cursor"], [])
         self.assertTrue(os.path.islink(cursor))

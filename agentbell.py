@@ -258,6 +258,10 @@ HOOK_DEDUPE_WINDOW_SECONDS = 5.0
 # and three tries with backoff took up to 18s, so the push died unrecorded.
 # What the budget cannot deliver goes to the offline queue instead.
 HOOK_SEND_BUDGET_SECONDS = 6.0
+HOOK_STDIN_MAX_BYTES = 65536
+HOOK_STDIN_WAIT_SECONDS = 0.15
+_REAL_MONOTONIC = time.monotonic
+_REAL_SLEEP = time.sleep
 
 BLOCK_START = "<!-- agentbell:start -->"
 BLOCK_END = "<!-- agentbell:end -->"
@@ -1312,12 +1316,20 @@ def _run_marker_is_stale(path, max_age, now):
     except OSError:
         return False
     started = None
+    consumed = None
     try:
         data = _read_json_object(path)
         if data.get("started_at") is not None:
             started = float(data.get("started_at"))
+        if data.get("consumed_at") is not None:
+            consumed = float(data.get("consumed_at"))
     except (OSError, ValueError, TypeError):
         started = None
+        consumed = None
+    if consumed is not None:
+        retain = max(float(HOOK_DEDUPE_WINDOW_SECONDS or 0), 10.0)
+        if consumed > 0 and now - consumed > retain:
+            return True
     if started is None:
         try:
             started = os.path.getmtime(path)
@@ -1360,18 +1372,42 @@ def write_start_marker(agent, session_id=None, cwd=None):
         json.dump({"agent": agent, "started_at": time.time()}, fh)
 
 
-def read_start_marker(agent, max_age=86400, session_id=None, cwd=None):
-    """Return elapsed seconds since the start marker (consumed on read)."""
+def read_start_marker(agent, max_age=86400, session_id=None, cwd=None, retain_seconds=0):
+    """Return elapsed seconds since the start marker (consumed on read).
+
+    When `retain_seconds > 0` (per-turn ids that are never reused across turns),
+    the consumed marker stays on disk briefly so a duplicate stop hook still
+    sees the turn's real duration instead of treating it as unknown.
+    """
     _sweep_stale_run_markers(max_age)
     path = _run_marker_path(agent, _marker_scope(session_id, cwd))
     age = None
+    data = None
+    now = time.time()
     try:
         data = _read_json_object(path)
-        age = time.time() - float(data.get("started_at", 0))
-        if not 0 <= age <= max_age:
-            age = None
+        consumed_at = data.get("consumed_at")
+        if consumed_at is not None and (
+                retain_seconds <= 0 or now - float(consumed_at) > retain_seconds):
+            data = None
+        else:
+            end_time = float(consumed_at) if consumed_at is not None else now
+            age = end_time - float(data.get("started_at", 0))
+            if not 0 <= age <= max_age:
+                age = None
     except (OSError, ValueError, TypeError):
         age = None
+    if age is not None and retain_seconds > 0 and isinstance(data, dict):
+        if "consumed_at" not in data:
+            data = dict(data, consumed_at=now)
+            try:
+                tmp = f"{path}.{os.getpid()}.tmp"
+                with open_private(tmp, "w") as fh:
+                    json.dump(data, fh)
+                os.replace(tmp, path)
+            except OSError:
+                pass
+        return age
     try:
         os.remove(path)
     except OSError:
@@ -1388,10 +1424,11 @@ def _dedupe_key(agent, event, message):
     return hashlib.sha1(raw).hexdigest()[:20]
 
 
-def claim_hook_send(agent, event, message, window=None, now=None):
+def claim_hook_send(agent, event, message, window=None, now=None, dedupe_token=None):
     """True when this exact hook push may go out.
 
-    False when an identical push (same agent, event and text) was claimed
+    False when an identical push (same agent, event and text - or same
+    per-turn `dedupe_token`) was claimed
     less than `window` seconds ago - the caller records that as
     `hook.skipped_duplicate` so the suppression stays visible in history and
     `verify`. Bookkeeping lives in one small JSON file that is pruned to the
@@ -1405,7 +1442,7 @@ def claim_hook_send(agent, event, message, window=None, now=None):
         return True
     now = time.time() if now is None else now
     path = _dedupe_path()
-    key = _dedupe_key(agent, event, message)
+    key = _dedupe_key(agent, event, message if dedupe_token is None else dedupe_token)
     try:
         seen = _read_json_object(path)
     except (OSError, ValueError):
@@ -2791,7 +2828,8 @@ def auto_drain(cfg, deadline=None):
 
 def send_notification(cfg, message, title=None, priority="normal", tags=None,
                       channels=None, force=False, timeout=10.0, event="notify",
-                      defer=None, agent=None, project=None, deadline=None):
+                      defer=None, agent=None, project=None, deadline=None,
+                      scope=None):
     def _hist(entry):
         # Attribution for `verify`: which agent fired this, what the original
         # hook event was when quiet hours / queueing rewrote it, and whether
@@ -2803,6 +2841,8 @@ def send_notification(cfg, message, title=None, priority="normal", tags=None,
                 entry["forced"] = True
         if project:
             entry["project"] = project
+        if scope:
+            entry["scope"] = scope
         if entry.get("event") != event:
             entry["source_event"] = event
         write_history(entry)
@@ -3791,7 +3831,12 @@ def agentbell_command(binary=None):
 # Windows (qwen_event_hooks). The rest get double quotes, which Git Bash and
 # a verbatim cmd line both read. Codex's cmd fallback cannot run a quoted
 # path; a plain one runs everywhere. Elsewhere it is sh.
-WINDOWS_HOOK_SHELLS = {"gemini": "powershell", "codex": "powershell", "qwen-code": "powershell"}
+WINDOWS_HOOK_SHELLS = {
+    "gemini": "powershell",
+    "codex": "powershell",
+    "qwen-code": "powershell",
+    "cursor": "powershell",
+}
 _WINDOWS_BARE_ARG = re.compile(r"[\w.:/~-]+$")      # \w: C:/Users/Jörg runs bare too
 
 
@@ -3835,17 +3880,9 @@ def _command_stem(token):
 _HOOK_WORD = re.compile(r"[A-Za-z0-9_.-]+$")
 
 
-def _parse_our_hook_command(command):
-    """(event, agent) when `command` is exactly a hook command agentbell
-    writes, else None.
-
-    Every binary shape agentbell_command() had at install time counts: the
-    launcher on PATH, a standalone copy, agentbell.exe, an interpreter plus
-    agentbell.py, quoted or not, behind PowerShell's `&`. After
-    `hook <event> --agent <slug>` only the flags agentbell adds may follow.
-    Anything else (`; afplay done.aiff`, `&& say done`, `--priority high`)
-    makes the command the user's, and install/uninstall leave it alone.
-    """
+def _parse_hook_command_parts(command):
+    """(binary, event, agent) when `command` is an exact hook command agentbell
+    writes, else None."""
     # POSIX parsing handles the single-quoted paths written by shlex.quote;
     # the non-POSIX fallback preserves backslashes in legacy bare Windows
     # paths. Trying both also supports Windows config fixtures on other hosts.
@@ -3874,8 +3911,128 @@ def _parse_our_hook_command(command):
             else:
                 break
         if not rest:
-            return parts[2], parts[4]
+            return parts[0], parts[2], parts[4]
     return None
+
+
+def _parse_our_hook_command(command):
+    """(event, agent) when `command` is exactly a hook command agentbell
+    writes, else None.
+
+    Every binary shape agentbell_command() had at install time counts: the
+    launcher on PATH, a standalone copy, agentbell.exe, an interpreter plus
+    agentbell.py, quoted or not, behind PowerShell's `&`. After
+    `hook <event> --agent <slug>` only the flags agentbell adds may follow.
+    Anything else (`; afplay done.aiff`, `&& say done`, `--priority high`)
+    makes the command the user's, and install/uninstall leave it alone.
+    """
+    parsed = _parse_hook_command_parts(command)
+    return (parsed[1], parsed[2]) if parsed else None
+
+
+def _same_file(a, b):
+    try:
+        return bool(a and b) and os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
+def _launcher_has_guard(binary_path, marker_bytes):
+    """True when `binary_path` is this running agentbell or a wrapper/copy
+    whose actual executed module contains `marker_bytes` (no subprocess)."""
+    if _same_file(binary_path, __file__):
+        return True
+    argv0 = sys.argv[0] if sys.argv and sys.argv[0] else ""
+    if argv0 and _command_stem(argv0) == PROG and _same_file(binary_path, argv0):
+        return True
+    try:
+        real = os.path.realpath(binary_path)
+        with open(real, "rb") as fh:
+            raw = fh.read(2 * 1024 * 1024)
+    except OSError:
+        return False
+    if marker_bytes in raw:
+        return True
+    # A standalone copy of agentbell.py embeds cmd_hook directly: if it lacked
+    # marker_bytes above, it is an older standalone copy regardless of nearby
+    # site-packages directories.
+    if b"def cmd_hook(" in raw or b"agentbell" not in raw:
+        return False
+    candidates = []
+    if raw.startswith(b"#!"):
+        first_line = raw.splitlines()[0][2:].strip().decode("utf-8", "replace")
+        shebang_parts = first_line.split()
+        interp = shebang_parts[0] if shebang_parts else ""
+        if os.path.basename(interp) == "env" and len(shebang_parts) > 1:
+            interp = shutil.which(shebang_parts[1]) or ""
+        if interp and os.path.isabs(interp) and os.path.exists(interp):
+            interp_dir = os.path.dirname(os.path.abspath(interp))
+            pref = os.path.dirname(interp_dir)
+            ver_match = re.match(r"python(\d+\.\d+)", os.path.basename(interp).lower())
+            if ver_match:
+                candidates.append(
+                    os.path.join(pref, "lib", f"python{ver_match.group(1)}",
+                                 "site-packages", "agentbell.py"))
+            else:
+                candidates.append(os.path.join(pref, "Lib", "site-packages", "agentbell.py"))
+                lib_dir = os.path.join(pref, "lib")
+                try:
+                    for entry in sorted(os.listdir(lib_dir)):
+                        if entry.lower().startswith("python"):
+                            candidates.append(
+                                os.path.join(lib_dir, entry, "site-packages", "agentbell.py"))
+                except OSError:
+                    pass
+    elif real.lower().endswith(".exe"):
+        pref = os.path.dirname(os.path.dirname(real))
+        if pref:
+            candidates.append(os.path.join(pref, "Lib", "site-packages", "agentbell.py"))
+    existing_mods = [p for p in candidates if os.path.isfile(p)]
+    if not existing_mods:
+        return False
+    for mod_path in existing_mods:
+        try:
+            with open(mod_path, "rb") as fh:
+                if marker_bytes not in fh.read(2 * 1024 * 1024):
+                    return False
+        except OSError:
+            return False
+    return True
+
+
+def _command_has_hook_guard(command, expected_agent, marker_bytes):
+    """True when an imported hook `command` mentioning agentbell will cleanly
+    self-suppress under a host that imports another agent's config."""
+    parsed = _parse_hook_command_parts(command)
+    if parsed is not None:
+        binary_token, _hook_event, agent_slug = parsed
+        if agent_slug != expected_agent:
+            return False
+        binary_path = binary_token if os.path.dirname(binary_token) else shutil.which(binary_token)
+        if not binary_path or not os.path.exists(binary_path):
+            return True
+        return _launcher_has_guard(binary_path, marker_bytes)
+    if re.search(r"(?:^|\s)--force(?:\s|$|['\"])", command):
+        return False
+    agents = re.findall(r"--agent\s+['\"]?([A-Za-z0-9_.-]+)", command)
+    if not agents or any(agent != expected_agent for agent in agents):
+        return False
+    matches = re.findall(
+        r"""(?:'([^']*agentbell(?:\.[A-Za-z0-9]+)?)'|"([^"]*agentbell(?:\.[A-Za-z0-9]+)?)"|([^\s'";&|()]*agentbell(?:\.[A-Za-z0-9]+)?))\s+hook\b""",
+        command,
+    )
+    if not matches:
+        return False
+    for match in matches:
+        token = next(part for part in match if part)
+        binary_path = token if os.path.dirname(token) else shutil.which(token)
+        if not binary_path:
+            return False
+        if not os.path.exists(binary_path):
+            continue
+        if not _launcher_has_guard(binary_path, marker_bytes):
+            return False
+    return True
 
 
 def _is_our_hook_command(command):
@@ -5263,14 +5420,6 @@ def _remove_owned_file(path):
     return True
 
 
-def _owned_rule_result(agent, project, add):
-    """Install/remove a whole-file .mdc rule we own (Cursor)."""
-    path = os.path.join(_project_dir(project), ".cursor", "rules", "agentbell.mdc")
-    if not add:
-        return {"agent": agent, "changed": _remove_owned_file(path), "path": path}
-    return {"agent": agent, "changed": _write_owned_rule(path, CURSOR_RULE), "path": path}
-
-
 def _windsurf_rule_result(project, add):
     """Windsurf/Devin Desktop rule files, in both formats the engine knows.
 
@@ -5676,6 +5825,340 @@ def _opencode_result(project, add):
             "refused": legacy["refused"], "notes": legacy["notes"]}
 
 
+def cursor_hooks_path():
+    """Cursor user hooks config: ~/.cursor/hooks.json (version 1, flat event arrays)."""
+    return os.path.join(_home(), ".cursor", "hooks.json")
+
+
+def cursor_event_hooks():
+    """Cursor's native hooks.json entries (beforeSubmitPrompt + stop).
+
+    Cursor validates hooks.json against `validators/hooksConfig.js`: `version`
+    must be a positive integer, `hooks` must be an object, and each event maps
+    directly to a flat array of hook script objects (no Claude matcher groups,
+    no `async` key). `timeout` is in seconds.
+    """
+    return {
+        "beforeSubmitPrompt": [
+            {"type": "command", "timeout": 10,
+             "command": _hook_command("started", "cursor") + " --silent"},
+        ],
+        "stop": [
+            {"type": "command", "timeout": 10,
+             "command": _hook_command("run_completed", "cursor")
+                        + f" --min-duration {HOOK_MIN_DURATION}"},
+        ],
+    }
+
+
+def _iter_flat_json_hooks(hooks):
+    """(event, entry) for each flat hook script object in Cursor's `hooks`."""
+    for event, entries in (hooks.items() if isinstance(hooks, dict) else ()):
+        for entry in (entries if isinstance(entries, list) else ()):
+            if isinstance(entry, dict):
+                yield event, entry
+
+
+def _flat_json_hook_owner_keys(event_hooks):
+    keys = set()
+    for event, entry in _iter_flat_json_hooks(event_hooks):
+        parsed = _parse_our_hook_command(entry.get("command", ""))
+        if parsed:
+            keys.add((event, _matcher_key(entry)) + parsed)
+    return keys
+
+
+def _is_owned_flat_json_hook(event, entry, owner_keys):
+    if not isinstance(entry, dict):
+        return False
+    command = entry.get("command")
+    parsed = _parse_our_hook_command(command) if isinstance(command, str) else None
+    return bool(parsed) and (event, _matcher_key(entry)) + parsed in owner_keys
+
+
+def _has_owned_flat_json_hook(path, event_hooks):
+    try:
+        data = _read_json_object(path)
+    except (OSError, ValueError):
+        return False
+    owner_keys = _flat_json_hook_owner_keys(event_hooks)
+    return any(_is_owned_flat_json_hook(event, entry, owner_keys)
+               for event, entry in _iter_flat_json_hooks(data.get("hooks")))
+
+
+def _merge_cursor_hooks(path, event_hooks, add=True):
+    """Add or remove agentbell's flat entries in ~/.cursor/hooks.json.
+
+    Preserves `"version": 1` and `"hooks": {}` when the last entry is removed,
+    because Cursor's `validators/hooksConfig.js` rejects `{"version": 1}`
+    without `"hooks"`.
+    """
+    if os.path.exists(path):
+        data = _load_hook_settings(path, event_hooks, add)
+    elif add:
+        data = {}
+    else:
+        return False
+    if "version" in data:
+        ver = data.get("version")
+        if isinstance(ver, bool) or not isinstance(ver, int) or ver < 1:
+            raise RuntimeError(f'{path}: "version" is not a positive integer - not touching it')
+    hooks = data.get("hooks") if "hooks" in data else {}
+    if hooks is None:
+        hooks = {}
+    if not isinstance(hooks, dict):
+        raise RuntimeError(f'{path}: "hooks" is not an object - not touching it')
+    owner_keys = _flat_json_hook_owner_keys(event_hooks)
+    had_owned_events = {event for event, entry in _iter_flat_json_hooks(hooks)
+                        if _is_owned_flat_json_hook(event, entry, owner_keys)}
+    if add:
+        owned = [entry["command"] for event, entry in _iter_flat_json_hooks(hooks)
+                 if _is_owned_flat_json_hook(event, entry, owner_keys)]
+        for _event, entry in _iter_flat_json_hooks(event_hooks):
+            parsed = _parse_our_hook_command(entry["command"])
+            if parsed:
+                entry["command"] = _with_tuned_min_duration(entry["command"], owned, parsed[1])
+    wanted_keys = ({_hook_key(entry) for _event, entry in _iter_flat_json_hooks(event_hooks)}
+                   if add else set())
+    changed = False
+    if add and "version" not in data:
+        data["version"] = 1
+        changed = True
+    for event in list(hooks):
+        entries = hooks[event]
+        if not isinstance(entries, list):
+            if event in event_hooks:
+                raise RuntimeError(f"{path}: hooks.{event} is not a list - not touching it")
+            continue
+        kept = [entry for entry in entries
+                if not (_is_owned_flat_json_hook(event, entry, owner_keys)
+                        and _hook_key(entry) not in wanted_keys)]
+        if len(kept) != len(entries):
+            changed = True
+            if not kept:
+                del hooks[event]
+            else:
+                hooks[event] = kept
+    if add:
+        for event, entries in event_hooks.items():
+            existing = hooks.setdefault(event, [])
+            if not isinstance(existing, list):
+                raise RuntimeError(f"{path}: hooks.{event} is not a list - not touching it")
+            if (event not in had_owned_events
+                    and any(isinstance(e, dict) and _matcher_key(e) == "*"
+                            and isinstance(e.get("command"), str)
+                            and _OUR_HOOK_RE.search(e["command"])
+                            and not _is_owned_flat_json_hook(event, e, owner_keys)
+                            for e in existing)):
+                continue
+            present = {_hook_key(entry) for entry in existing
+                       if _is_owned_flat_json_hook(event, entry, owner_keys)}
+            for entry in entries:
+                if _hook_key(entry) in present:
+                    continue
+                existing.append(entry)
+                changed = True
+    if not changed:
+        return False
+    data.setdefault("version", 1)
+    data["hooks"] = hooks
+    write_json_atomic(path, data)
+    return True
+
+
+def _cursor_legacy_rule_path(project):
+    return os.path.join(_project_dir(project), ".cursor", "rules", "agentbell.mdc")
+
+
+def _cursor_legacy_rule_state(project=None):
+    """"absent", "owned" (exact LF or CRLF CURSOR_RULE), or "conflict"."""
+    path = _cursor_legacy_rule_path(project)
+    if not os.path.lexists(path):
+        return "absent"
+    if os.path.islink(path) or not os.path.isfile(path):
+        return "conflict"
+    try:
+        with open(path, "r", encoding="utf-8", newline="") as fh:
+            raw = fh.read()
+    except (OSError, UnicodeDecodeError):
+        return "conflict"
+    if raw in (CURSOR_RULE, CURSOR_RULE.replace("\n", "\r\n")):
+        return "owned"
+    return "conflict"
+
+
+def _remove_legacy_cursor_rule(project=None):
+    """Remove `<project>/.cursor/rules/agentbell.mdc` only when byte-for-byte
+    agentbell's LF or CRLF rule; refuse modified files and symlinks."""
+    path = _cursor_legacy_rule_path(project)
+    state = _cursor_legacy_rule_state(project)
+    if state == "absent":
+        return {"changed": False, "refused": False, "notes": []}
+    if state == "conflict":
+        return {
+            "changed": False,
+            "refused": True,
+            "notes": [f"cursor: {path} is modified or a symlink; left it unchanged. "
+                      "Remove or rename it yourself if you no longer want it"],
+        }
+    os.remove(path)
+    return {"changed": True, "refused": False, "notes": []}
+
+
+# Claude Code events Cursor's `claude-code-mapper.js` imports and executes.
+_CURSOR_IMPORTED_CLAUDE_EVENTS = (
+    "PreToolUse", "PostToolUse", "UserPromptSubmit", "Stop",
+    "SubagentStop", "SessionStart", "SessionEnd", "PreCompact",
+)
+
+
+def _cursor_imported_claude_paths(project):
+    proj = _project_dir(project)
+    candidates = [
+        claude_settings_path(),
+        os.path.join(proj, ".claude", "settings.json"),
+        os.path.join(proj, ".claude", "settings.local.json"),
+    ]
+    seen, paths = set(), []
+    for candidate in candidates:
+        key = os.path.normcase(os.path.abspath(candidate))
+        if key not in seen:
+            seen.add(key)
+            paths.append(candidate)
+    return paths
+
+
+def _cursor_imported_claude_conflicts(project=None):
+    """Claude settings paths whose Cursor-imported hooks run an older or
+    unguarded agentbell command that would double-notify under Cursor."""
+    conflicts = []
+    for path in _cursor_imported_claude_paths(project):
+        if not os.path.exists(path):
+            continue
+        try:
+            data = _read_json_object(path)
+        except (OSError, ValueError):
+            continue
+        hooks = data.get("hooks")
+        if not isinstance(hooks, dict):
+            continue
+        bad = False
+        for event, _group, entry in _iter_json_hooks(hooks):
+            if event not in _CURSOR_IMPORTED_CLAUDE_EVENTS or not isinstance(entry, dict):
+                continue
+            command = entry.get("command")
+            if not isinstance(command, str) or not _OUR_HOOK_RE.search(command):
+                continue
+            if not _command_has_hook_guard(command, "claude", b"_running_under_cursor_host"):
+                bad = True
+                break
+        if bad:
+            conflicts.append(path)
+    return conflicts
+
+
+def _is_cursor_agent_binary(path):
+    """True when an `agent` executable on PATH is Cursor CLI's launcher, never
+    Grok's `~/.grok/bin/agent` alias or an unrelated `agent` command."""
+    if not path:
+        return False
+    grok_home = os.environ.get("GROK_HOME") or os.path.join(_home(), ".grok")
+    grok_norm = os.path.normcase(os.path.abspath(grok_home))
+    for candidate in (path, os.path.realpath(path)):
+        norm = candidate.replace("\\", "/").lower()
+        parts = [p for p in norm.split("/") if p]
+        if any(p == ".grok" or p.startswith("grok") for p in parts):
+            return False
+        try:
+            if os.path.commonpath([os.path.normcase(os.path.abspath(candidate)),
+                                   grok_norm]) == grok_norm:
+                return False
+        except ValueError:
+            pass
+    resolved = os.path.realpath(path)
+    for candidate in (path, resolved):
+        parts = [p for p in candidate.replace("\\", "/").lower().split("/") if p]
+        if any(p in ("cursor", "cursor-agent", "cursor-agent.exe",
+                     "cursor-agent.cmd", "cursor-agent.ps1", "cursor.app")
+               for p in parts):
+            return True
+    try:
+        with open(resolved, "rb") as fh:
+            head = fh.read(4096)
+    except OSError:
+        return False
+    if b"grok" in head.lower():
+        return False
+    return any(marker in head for marker in (
+        b"CURSOR_INVOKED_AS", b"cursor-agent", b"cursor-compile-cache"))
+
+
+def _detect_cursor():
+    if _detect_bins_paths(
+            ("cursor", "cursor-agent"),
+            (os.path.join(_home(), ".cursor"), os.path.join(".", ".cursor"))):
+        return True
+    return _is_cursor_agent_binary(shutil.which("agent"))
+
+
+def _cursor_result(project, add, clean_legacy_rule=True):
+    path = cursor_hooks_path()
+    event_hooks = cursor_event_hooks()
+    rule_path = _cursor_legacy_rule_path(project) if clean_legacy_rule else None
+    rule_state = _cursor_legacy_rule_state(project) if clean_legacy_rule else "absent"
+    proj_dir = _project_dir(project)
+    if add:
+        if rule_state == "conflict":
+            return {
+                "agent": "cursor", "changed": False, "path": path, "refused": True,
+                "notes": [f"cursor: {rule_path} is modified or a symlink; left it and "
+                          f"{path} unchanged so Cursor does not double-notify. Remove or "
+                          f"rename {rule_path} yourself, then run `{PROG} hooks install cursor`"],
+            }
+        conflicts = _cursor_imported_claude_conflicts(project)
+        if conflicts:
+            where = ", ".join(conflicts)
+            return {
+                "agent": "cursor", "changed": False, "path": path, "refused": True,
+                "notes": [f"cursor: Cursor auto-imports Claude Code hooks, and {where} "
+                          "runs an older or unguarded agentbell hook that would double-notify; "
+                          f"update Claude hooks first (`{PROG} hooks install claude`) or "
+                          f"remove the conflicting hook, then run `{PROG} hooks install cursor`"],
+            }
+        if _has_user_wrapped_hook(path) and not _has_owned_flat_json_hook(path, event_hooks):
+            return {"agent": "cursor", "changed": False, "path": path,
+                    "notes": [_wrapped_hook_note("cursor")]}
+        changed = _merge_cursor_hooks(path, event_hooks, add=True)
+        notes = []
+        if rule_state == "owned":
+            os.remove(rule_path)
+            pruned = _prune_empty_dirs(True, rule_path, proj_dir)
+            changed = True
+            notes.append(f"cursor: removed legacy rule file {rule_path}")
+            notes.extend(f"cursor: {n}" for n in pruned["notes"])
+        return {"agent": "cursor", "changed": changed, "path": path, "notes": notes}
+    changed = _merge_cursor_hooks(path, event_hooks, add=False)
+    notes = []
+    refused = False
+    left = [command for command in _json_hook_commands(path) if _OUR_HOOK_RE.search(command)]
+    if left:
+        notes.append(f"cursor: {len(left)} hook command(s) mention agentbell but are not "
+                     "exactly agentbell's own (you wrote or changed them), so they were "
+                     f"left in place in {path}")
+    if rule_state == "owned":
+        os.remove(rule_path)
+        pruned = _prune_empty_dirs(True, rule_path, proj_dir)
+        changed = True
+        notes.append(f"cursor: removed legacy rule file {rule_path}")
+        notes.extend(f"cursor: {n}" for n in pruned["notes"])
+    elif rule_state == "conflict":
+        refused = True
+        notes.append(f"cursor: {rule_path} is modified or a symlink; left it unchanged. "
+                     "Remove or rename it yourself if you no longer want it")
+    return {"agent": "cursor", "changed": changed, "path": path,
+            "refused": refused, "notes": notes}
+
+
 AGENTS = ["claude", "codex", "gemini", "kimi", "qwen-code",
           "opencode", "cursor", "windsurf", "cline", "continue", "zed", "aider"]
 
@@ -5736,15 +6219,12 @@ AGENT_SPECS = {
         "status": lambda project: os.path.exists(opencode_plugin_paths(project)[0]),
     },
     "cursor": {
-        "scope": "project", "kind": "file", "reliability": "rule",
-        "detect": lambda: _detect_bins_paths(
-            ("cursor",),
-            (os.path.join(_home(), ".cursor"), os.path.join(".", ".cursor"))),
-        "path": lambda project: os.path.join(
-            _project_dir(project), ".cursor", "rules", "agentbell.mdc"),
-        "install": lambda project, add: _owned_rule_result("cursor", project, add),
-        "status": lambda project: os.path.exists(os.path.join(
-            _project_dir(project), ".cursor", "rules", "agentbell.mdc")),
+        "scope": "global", "kind": "file", "reliability": "hook",
+        "detect": _detect_cursor,
+        "path": lambda project: cursor_hooks_path(),
+        "install": _cursor_result,
+        "uninstall_global": lambda: _cursor_result(None, False, clean_legacy_rule=False),
+        "status": lambda project: _file_contains_our_hook(cursor_hooks_path()),
     },
     "windsurf": {
         "scope": "project", "kind": "file", "reliability": "rule",
@@ -5957,9 +6437,13 @@ def hooks_status(project=None):
         status = "installed" if installed else "not installed"
         if agent in ("codex", "kimi") and _toml_hooks_state(agent) == "stale":
             status = "update needed"
-        if ((agent in ("claude", "gemini", "qwen-code") and _has_user_wrapped_hook(path))
+        if ((agent in ("claude", "gemini", "qwen-code", "cursor") and _has_user_wrapped_hook(path))
                 or (agent in ("codex", "kimi") and _toml_hooks_state(agent) == "wrapper")):
             status = "user wrapper"
+        if (agent == "cursor" and status != "user wrapper"
+                and _cursor_legacy_rule_state(project) == "owned"
+                and not _cursor_imported_claude_conflicts(project)):
+            status = "update needed"
         if agent == "aider" and aider_state == "outdated":
             status = "update needed"
         if agent == "opencode" and installed and opencode_plugin_stale(project):
@@ -6419,7 +6903,9 @@ def mcp_client_present(client):
     if client == "kimi":
         return bool(shutil.which("kimi")) or os.path.isdir(os.path.join(home, ".kimi-code"))
     if client == "cursor":
-        return bool(shutil.which("cursor")) or os.path.isdir(os.path.join(home, ".cursor"))
+        return (bool(shutil.which("cursor")) or bool(shutil.which("cursor-agent"))
+                or _is_cursor_agent_binary(shutil.which("agent"))
+                or os.path.isdir(os.path.join(home, ".cursor")))
     if client == "vscode":
         return bool(shutil.which("code")) or os.path.isdir(os.path.dirname(vscode_mcp_path()))
     if client == "opencode":
@@ -7229,7 +7715,8 @@ def _agent_hook_entries():
         entries.append({
             "kind": "hooks", "label": f"{agent} hooks in {path}",
             "action": "remove the agentbell hooks (your other settings stay)",
-            "apply": lambda s=spec: s["install"](None, add=False),
+            "apply": lambda s=spec: (s["uninstall_global"]() if "uninstall_global" in s
+                                     else s["install"](None, add=False)),
             # hooks the user wrote still run agentbell after the removal
             "still": lambda s=spec: s["status"](None),
         })
@@ -7256,6 +7743,17 @@ def _project_entries(project):
             "action": action,
             "apply": lambda s=spec, p=project, f=path: _prune_empty_dirs(
                 _removed_or_raise(s["install"](p, add=False)), f, p),
+        })
+    cursor_rule = _cursor_legacy_rule_path(project)
+    if _cursor_legacy_rule_state(project) != "absent":
+        action = "delete the legacy agentbell rule file"
+        if _dirs_below(cursor_rule, project):
+            action += "; then its folders, if that leaves them empty"
+        entries.append({
+            "kind": "hooks", "label": f"cursor rule {cursor_rule}",
+            "action": action,
+            "apply": lambda p=project, f=cursor_rule: _prune_empty_dirs(
+                _removed_or_raise(_remove_legacy_cursor_rule(p)), f, p),
         })
     for scope, target in (("global", None), ("project", project)):
         preferred, others = opencode_plugin_paths(target)
@@ -8436,6 +8934,22 @@ def doctor_checks(cfg, send=False):
             "user-owned shell wrapper found for " + ", ".join(wrapped_hooks)
             + "; agentbell will not replace it or install a second hook",
             "inspect and update or remove the wrapper manually"))
+    if _cursor_legacy_rule_state() == "conflict":
+        rule_path = _cursor_legacy_rule_path(None)
+        checks.append(_check(
+            WARN, "cursor rule",
+            f"{rule_path} is modified or a symlink - remove or rename it so Cursor "
+            "does not double-notify",
+            f"inspect {rule_path}, then run: agentbell hooks install cursor"))
+    cursor_present = "cursor" in installed_hooks or "cursor" in outdated_hooks or _detect_cursor()
+    cursor_claude_conflicts = _cursor_imported_claude_conflicts() if cursor_present else []
+    if cursor_claude_conflicts:
+        checks.append(_check(
+            WARN, "cursor hooks",
+            "Cursor auto-imports Claude Code hooks, and "
+            + ", ".join(cursor_claude_conflicts)
+            + " runs an older or unguarded agentbell hook that would double-notify",
+            "agentbell hooks install claude"))
     if missing:
         checks.append(_check(WARN, "agent hooks",
                              ("found but not wired up: " if installed_hooks
@@ -8667,9 +9181,10 @@ def hook_observations(records, since_seconds, now=None, project=None):
             "skipped_duplicate": 0,
             "failed": 0, "forced": 0, "events": {},
             "last_ts": ts, "started_delivered": 0, "duplicates": [],
-            "unknown_events": {}, "notify_calls": 0, "_last": {},
+            "unknown_events": {}, "notify_calls": 0, "_recent": {},
         })
         obs["last_ts"] = max(obs["last_ts"], ts)
+        rec_scope = rec.get("scope") if isinstance(rec.get("scope"), str) and rec.get("scope") else None
         event = str(rec.get("event") or "")
         canonical = str(rec.get("source_event") or event)
         short = canonical[5:] if canonical.startswith("hook.") else canonical
@@ -8699,8 +9214,11 @@ def hook_observations(records, since_seconds, now=None, project=None):
             obs["skipped_duplicate"] += 1
             obs["events"][short] = obs["events"].get(short, 0) + 1
             if short in DUPLICATE_EVENTS:
-                last_ts = obs["_last"].get(short)
-                gap = round(ts - last_ts, 1) if last_ts is not None else None
+                recent = obs["_recent"].get(short, [])
+                matches = [pts for pts, pscope in recent
+                           if rec_scope is None or pscope is None or rec_scope == pscope]
+                last_ts = matches[-1] if matches else (recent[-1][0] if recent else None)
+                gap = round(ts - last_ts, 1) if last_ts is not None and ts >= last_ts else None
                 obs["duplicates"].append({"event": short, "ts": ts,
                                           "gap_seconds": gap, "suppressed": True})
             continue
@@ -8721,15 +9239,20 @@ def hook_observations(records, since_seconds, now=None, project=None):
             obs["started_delivered"] += 1
         # Near-duplicate tracking is per event label (an interleaved event in
         # between must not reset it) and skips forced records - a manually
-        # re-run smoke test is a human, not a second integration.
+        # re-run smoke test is a human, not a second integration. Distinct
+        # opaque `scope` values identify distinct parallel sessions/turns.
         if short in DUPLICATE_EVENTS and not rec.get("forced"):
-            last_ts = obs["_last"].get(short)
-            if last_ts is not None and 0 <= ts - last_ts <= DUPLICATE_WINDOW_SECONDS:
+            recent = [(pts, pscope) for pts, pscope in obs["_recent"].get(short, [])
+                      if 0 <= ts - pts <= DUPLICATE_WINDOW_SECONDS]
+            matches = [pts for pts, pscope in recent
+                       if rec_scope is None or pscope is None or rec_scope == pscope]
+            if matches:
                 obs["duplicates"].append({"event": short, "ts": ts,
-                                          "gap_seconds": round(ts - last_ts, 1)})
-            obs["_last"][short] = ts
+                                          "gap_seconds": round(ts - matches[-1], 1)})
+            recent.append((ts, rec_scope))
+            obs["_recent"][short] = recent
     for obs in agents.values():
-        del obs["_last"]
+        del obs["_recent"]
     return agents
 
 
@@ -9455,28 +9978,50 @@ def cmd_notify(args):
         raise SystemExit(3)
 
 
-def read_hook_payload(stream=None, raw=None):
-    """The host's hook JSON, if one is already waiting on stdin.
+_LAST_HOOK_RAW = {}
 
-    Claude Code and others pass `session_id` this way. Reading must not
-    block: an interactive `agentbell hook` has a terminal on stdin, and a
-    hook whose payload is not written yet must still exit. `raw` skips the
-    read; tests pass the text directly.
+
+def read_hook_payload(stream=None, raw=None):
+    """The host's hook JSON, read from stdin within a short bounded deadline.
+
+    Claude Code, Cursor and others pass session/turn metadata on stdin; some
+    hosts spawn the hook before writing to the pipe. Reading returns at once
+    for a terminal, stops as soon as a complete JSON value or EOF arrives,
+    caps reads at 64 KiB, and never blocks past HOOK_STDIN_WAIT_SECONDS.
+    `raw` skips the read; tests pass the text directly.
     """
     if raw is None:
         raw = _read_ready_text(sys.stdin if stream is None else stream)
     raw = (raw or "").strip()
+    _LAST_HOOK_RAW["text"] = raw
     if not raw:
         return {}
     try:
         data = json.loads(raw)
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, RecursionError):
         return {}
     return data if isinstance(data, dict) else {}
 
 
-def _read_ready_text(stream, limit=65536):
-    """Bytes already buffered on `stream`, or "". Never waits for more."""
+def _is_complete_json_bytes(buf):
+    """True once `buf` holds a complete UTF-8 JSON value, so an open pipe
+    returns immediately without waiting out the stdin deadline."""
+    trimmed = bytes(buf).strip()
+    if not trimmed:
+        return False
+    tail = trimmed[-1:]
+    if tail not in (b"}", b"]", b'"') and not tail.isalnum():
+        return False
+    try:
+        json.loads(trimmed.decode("utf-8"))
+        return True
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return False
+
+
+def _read_ready_text(stream, limit=HOOK_STDIN_MAX_BYTES, wait=HOOK_STDIN_WAIT_SECONDS):
+    """Bounded UTF-8 text from `stream` (up to `limit` bytes, `wait` seconds).
+    Returns immediately on a TTY, EOF, 64 KiB cap, or a complete JSON value."""
     try:
         if stream.isatty():
             return ""
@@ -9486,43 +10031,77 @@ def _read_ready_text(stream, limit=65536):
         fd = stream.fileno()
     except (AttributeError, OSError, ValueError):
         return ""
+    deadline = _REAL_MONOTONIC() + max(0.0, float(wait))
     if os.name == "nt":
-        return _read_ready_windows(fd, limit)
+        return _read_ready_windows(fd, limit, deadline)
     try:
         import fcntl
+        import select
         flags = fcntl.fcntl(fd, fcntl.F_GETFL)
     except (ImportError, OSError):
         return ""
+    buf = bytearray()
     try:
         fcntl.fcntl(fd, fcntl.F_SETFL, flags | os.O_NONBLOCK)
-        try:
-            data = os.read(fd, limit)
-        except BlockingIOError:
-            data = b""
-    except OSError:
-        data = b""
+        while len(buf) < limit:
+            try:
+                chunk = os.read(fd, limit - len(buf))
+            except BlockingIOError:
+                remaining = deadline - _REAL_MONOTONIC()
+                if remaining <= 0:
+                    break
+                try:
+                    select.select([fd], [], [], min(0.02, remaining))
+                except (OSError, ValueError):
+                    _REAL_SLEEP(min(0.005, remaining))
+                continue
+            except InterruptedError:
+                continue
+            except OSError:
+                break
+            if not chunk:
+                break
+            buf.extend(chunk)
+            if len(buf) >= limit or _is_complete_json_bytes(buf):
+                break
     finally:
         try:
             fcntl.fcntl(fd, fcntl.F_SETFL, flags)
         except OSError:
             pass
-    return data.decode("utf-8", "replace")
+    return bytes(buf).decode("utf-8", "replace")
 
 
-def _read_ready_windows(fd, limit):
-    """PeekNamedPipe: a Windows pipe cannot be polled with select()."""
+def _read_ready_windows(fd, limit, deadline=None):
+    """PeekNamedPipe loop: a Windows pipe cannot be polled with select()."""
+    if deadline is None:
+        deadline = _REAL_MONOTONIC()
+    buf = bytearray()
     try:
         import ctypes
         import msvcrt
         handle = msvcrt.get_osfhandle(fd)
         avail = ctypes.c_ulong(0)
-        ok = ctypes.windll.kernel32.PeekNamedPipe(
-            handle, None, 0, None, ctypes.byref(avail), None)
-        if not ok or avail.value <= 0:
-            return ""
-        return os.read(fd, min(int(avail.value), limit)).decode("utf-8", "replace")
+        while len(buf) < limit:
+            ok = ctypes.windll.kernel32.PeekNamedPipe(
+                handle, None, 0, None, ctypes.byref(avail), None)
+            if not ok:
+                break
+            if avail.value > 0:
+                chunk = os.read(fd, min(int(avail.value), limit - len(buf)))
+                if not chunk:
+                    break
+                buf.extend(chunk)
+                if len(buf) >= limit or _is_complete_json_bytes(buf):
+                    break
+                continue
+            remaining = deadline - _REAL_MONOTONIC()
+            if remaining <= 0:
+                break
+            _REAL_SLEEP(min(0.005, remaining))
     except Exception:  # noqa: BLE001 - no payload is safer than blocking
-        return ""
+        pass
+    return bytes(buf).decode("utf-8", "replace")
 
 
 def _hook_session(payload):
@@ -9535,12 +10114,69 @@ def _hook_session(payload):
     return None
 
 
+def _cursor_turn_ids(payload):
+    """(turn_or_session_key, has_turn_generation) from a Cursor hook payload."""
+    if not isinstance(payload, dict):
+        return None, False
+    conv = (_scope_token(payload.get("conversation_id"))
+            or _scope_token(payload.get("conversationId")))
+    gen = (_scope_token(payload.get("generation_id"))
+           or _scope_token(payload.get("generationId")))
+    if conv and gen:
+        return f"{conv}:{gen}", True
+    fallback = conv or _hook_session(payload)
+    return (fallback or None), False
+
+
+def _running_under_cursor_host(payload, raw=""):
+    """True when Cursor's hook executor ran a hook imported from Claude settings.
+
+    Requires positive Cursor-specific evidence on stdin: `cursor_version` on a
+    parsed payload, or Cursor's `cursor_version` / (`conversation_id` +
+    `generation_id` alongside `CURSOR_VERSION`) on a truncated >64 KiB payload.
+    An inherited `CURSOR_VERSION` alone never suppresses a real Claude Code
+    session whose stdin was empty or carried Claude's own schema.
+    """
+    if isinstance(payload, dict) and payload:
+        return bool(_scope_token(payload.get("cursor_version")))
+    if not raw:
+        return False
+    if '"cursor_version"' in raw:
+        return True
+    return (bool(os.environ.get("CURSOR_VERSION", "").strip())
+            and '"conversation_id"' in raw
+            and '"generation_id"' in raw)
+
+
+def _hook_cwd(args, payload):
+    if args.cwd:
+        return args.cwd
+    if isinstance(payload, dict):
+        cwd = payload.get("cwd")
+        if isinstance(cwd, str) and cwd:
+            return cwd
+        if args.agent == "cursor":
+            roots = payload.get("workspace_roots")
+            if isinstance(roots, list):
+                for root in roots:
+                    if isinstance(root, str) and root:
+                        return root
+    if args.agent == "cursor":
+        env_dir = os.environ.get("CURSOR_PROJECT_DIR") or ""
+        if env_dir:
+            return env_dir
+    return None
+
+
 def run_hook(cfg, event, agent, cwd=None, duration=None, force=False, silent=False,
-             min_duration=None, session_id=None, dedupe=True):
-    deadline = time.time() + HOOK_SEND_BUDGET_SECONDS
+             min_duration=None, session_id=None, dedupe=True, scope=None,
+             turn_dedupe_token=None, retain_marker_seconds=0, deadline=None):
+    if deadline is None:
+        deadline = time.time() + HOOK_SEND_BUDGET_SECONDS
     spec = HOOK_EVENTS[event]
     validate_agent_name(agent)
     project = _normalized_project(cwd)
+    opaque_scope = _marker_scope(session_id=scope) if scope else None
     # A session id isolates parallel sessions even when they share a cwd.
     marker_cwd = None if session_id else cwd
     if event == "started":
@@ -9554,7 +10190,8 @@ def run_hook(cfg, event, agent, cwd=None, duration=None, force=False, silent=Fal
     message = f"{spec['emoji']} {agent_label} {event.replace('-', ' ')} ({cwd or os.getcwd()})"
     if event in ("run_completed", "run_failed"):
         if duration is None:
-            duration = read_start_marker(agent, session_id=session_id, cwd=marker_cwd)
+            duration = read_start_marker(agent, session_id=session_id, cwd=marker_cwd,
+                                         retain_seconds=retain_marker_seconds)
         if duration is not None:
             message += f" in {format_duration(duration)}"
     # "finished" fires after every turn. A 20-second answer while you are
@@ -9562,20 +10199,31 @@ def run_hook(cfg, event, agent, cwd=None, duration=None, force=False, silent=Fal
     # from is. Failures always notify, and an unknown duration always notifies.
     if (event == "run_completed" and min_duration and duration is not None
             and duration < float(min_duration) and not force):
-        write_history({"event": "hook.skipped_short", "agent": agent,
-                       "project": project,
-                       "duration": round(float(duration), 1),
-                       "min_duration": float(min_duration)})
+        short_rec = {"event": "hook.skipped_short", "agent": agent,
+                     "project": project,
+                     "duration": round(float(duration), 1),
+                     "min_duration": float(min_duration)}
+        if opaque_scope:
+            short_rec["scope"] = opaque_scope
+        write_history(short_rec)
         return {"ok": True, "skipped": "shorter than min-duration"}
     # The same push twice within seconds is one event reported twice (a host
     # emitting session-idle twice, parallel sessions dying on one outage, a
     # double integration) - one buzz carries all of it. Recorded, never
     # silent: `verify` counts these and still flags a double integration.
-    if dedupe and not force and not claim_hook_send(agent, f"hook.{event}", message):
-        write_history({"event": "hook.skipped_duplicate", "agent": agent,
-                       "project": project,
-                       "source_event": f"hook.{event}", "message": message,
-                       "window": HOOK_DEDUPE_WINDOW_SECONDS})
+    dedupe_token = None
+    if turn_dedupe_token:
+        dedupe_token = (turn_dedupe_token if turn_dedupe_token.startswith("turn:")
+                        else f"{turn_dedupe_token}\n{message}")
+    if dedupe and not force and not claim_hook_send(agent, f"hook.{event}", message,
+                                                    dedupe_token=dedupe_token):
+        dup_rec = {"event": "hook.skipped_duplicate", "agent": agent,
+                   "project": project,
+                   "source_event": f"hook.{event}", "message": message,
+                   "window": HOOK_DEDUPE_WINDOW_SECONDS}
+        if opaque_scope:
+            dup_rec["scope"] = opaque_scope
+        write_history(dup_rec)
         return {"ok": True, "skipped": "identical push within dedupe window"}
     return send_notification(
         cfg, message, title=title,
@@ -9587,6 +10235,7 @@ def run_hook(cfg, event, agent, cwd=None, duration=None, force=False, silent=Fal
         agent=agent,
         project=project,
         deadline=deadline,
+        scope=opaque_scope,
     )
 
 
@@ -9606,25 +10255,58 @@ def cmd_hook(args):
         except Exception:  # noqa: BLE001
             pass
         raise SystemExit(0)
+    hook_cwd = args.cwd
     try:
+        hook_deadline = time.time() + HOOK_SEND_BUDGET_SECONDS
+        _LAST_HOOK_RAW.clear()
         payload = read_hook_payload()
+        raw_stdin = _LAST_HOOK_RAW.pop("text", "")
+        if args.agent == "claude" and not args.force and _running_under_cursor_host(payload, raw_stdin):
+            raise SystemExit(0)
+        hook_cwd = _hook_cwd(args, payload)
+        session_id = _hook_session(payload)
+        extra = {}
+        if args.agent == "cursor":
+            turn_key, has_turn = _cursor_turn_ids(payload)
+            if turn_key:
+                session_id = turn_key
+                extra["scope"] = turn_key
+                if has_turn:
+                    extra["turn_dedupe_token"] = f"turn:{turn_key}"
+                    extra["retain_marker_seconds"] = max(
+                        float(HOOK_DEDUPE_WINDOW_SECONDS or 0), 10.0)
+                else:
+                    extra["turn_dedupe_token"] = f"session:{turn_key}"
+            if event == "run_completed" and isinstance(payload, dict):
+                raw_status = payload.get("status")
+                status = raw_status.strip().lower() if isinstance(raw_status, str) else ""
+                if status == "aborted":
+                    marker_cwd = None if session_id else hook_cwd
+                    read_start_marker(args.agent, session_id=session_id, cwd=marker_cwd)
+                    raise SystemExit(0)
+                if status == "error":
+                    event = "run_failed"
         dedupe = not (getattr(args, "no_dedupe", False)
                       and event == "permission_required"
                       and args.agent == "claude")
         run_hook(Config(), event, args.agent,
-                 cwd=args.cwd or (payload.get("cwd") if isinstance(payload.get("cwd"), str) else None),
+                 cwd=hook_cwd,
                  duration=args.duration, force=args.force, silent=args.silent,
                  min_duration=args.min_duration,
-                 session_id=_hook_session(payload),
-                 dedupe=dedupe)
+                 session_id=session_id,
+                 dedupe=dedupe,
+                 deadline=hook_deadline,
+                 **extra)
     # A hook must never fail the agent's turn, and Config() reports an
     # unreadable config as SystemExit - but the failure must stay visible.
     except (Exception, SystemExit) as exc:  # noqa: BLE001
-        _record_hook_error(event, args, exc)
+        if isinstance(exc, SystemExit) and exc.code == 0:
+            raise
+        _record_hook_error(event, args, exc, cwd=hook_cwd)
     raise SystemExit(0)
 
 
-def _record_hook_error(event, args, exc):
+def _record_hook_error(event, args, exc, cwd=None):
     """One history record and one stderr line for a hook that failed. Never raises."""
     if isinstance(exc, SystemExit):
         detail = str(exc.code).replace(f"{PROG}: ", "", 1)
@@ -9637,7 +10319,7 @@ def _record_hook_error(event, args, exc):
         record["forced"] = True
     where = "recorded in 'agentbell history'"
     try:
-        record["project"] = _normalized_project(args.cwd)
+        record["project"] = _normalized_project(args.cwd if cwd is None else cwd)
     except Exception:  # noqa: BLE001 - e.g. the working directory was deleted
         pass
     try:
@@ -10284,7 +10966,7 @@ def cmd_queue(args):
 
 
 def cmd_hooks(args):
-    # None = default scope (OpenCode global, Cursor in the current dir)
+    # None = default scope (global hooks, rule files in the current dir)
     project = getattr(args, "project", None)
     if args.sub is None or args.sub == "status":
         rows = hooks_status(project=project)
@@ -10738,10 +11420,10 @@ def build_parser():
         p.add_argument("agent", nargs="+", choices=AGENTS + ["all"],
                        help="agents to change, or 'all' (every supported agent)")
         p.add_argument("--project", default=None,
-                       help="project dir for the rule files (Cursor, Windsurf, Cline, "
-                            "Continue, Zed, Aider) and the OpenCode plugin "
-                            "(<dir>/.opencode/); default: rule files in the current "
-                            "dir, OpenCode global")
+                       help="project dir for the rule files (Windsurf, Cline, "
+                            "Continue, Zed, Aider), legacy Cursor rule cleanup, and the "
+                            "OpenCode plugin (<dir>/.opencode/); default: rule files in "
+                            "the current dir, OpenCode global")
         p.set_defaults(func=cmd_hooks)
     p_status = p_hooks_sub.add_parser("status", help="show which agents are wired")
     p_status.add_argument("--project", default=None,

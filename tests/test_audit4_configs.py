@@ -348,7 +348,7 @@ class TestIntegrateMcpEntry(_Home):
 
 
 class TestJsonHooksTestsIgnoreTheCwd(unittest.TestCase):
-    """CFG-6: a Cursor rule in the developer's checkout failed a json-hooks test."""
+    """CFG-6: a rule file in the developer's checkout failed a json-hooks test."""
 
     def test_the_next_steps_test_passes_next_to_a_cursor_rule(self):
         import test_audit3_json_hooks
@@ -358,6 +358,10 @@ class TestJsonHooksTestsIgnoreTheCwd(unittest.TestCase):
         os.makedirs(os.path.dirname(rule))
         with open(rule, "w", encoding="utf-8") as fh:
             fh.write(an.CURSOR_RULE)
+        ws_rule = os.path.join(cwd, ".windsurf", "rules", "agentbell.md")
+        os.makedirs(os.path.dirname(ws_rule))
+        with open(ws_rule, "w", encoding="utf-8") as fh:
+            fh.write(an.WINDSURF_RULE)
         self.addCleanup(os.chdir, os.getcwd())
         os.chdir(cwd)
         suite = unittest.defaultTestLoader.loadTestsFromName(
@@ -367,6 +371,7 @@ class TestJsonHooksTestsIgnoreTheCwd(unittest.TestCase):
         suite.run(result)
         self.assertEqual((result.testsRun, result.failures, result.errors), (1, [], []))
         self.assertTrue(os.path.exists(rule))
+        self.assertTrue(os.path.exists(ws_rule))
 
 
 if __name__ == "__main__":
