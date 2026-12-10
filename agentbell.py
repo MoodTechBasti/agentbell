@@ -1391,7 +1391,8 @@ def read_start_marker(agent, max_age=86400, session_id=None, cwd=None, retain_se
                 retain_seconds <= 0 or now - float(consumed_at) > retain_seconds):
             data = None
         else:
-            age = now - float(data.get("started_at", 0))
+            end_time = float(consumed_at) if consumed_at is not None else now
+            age = end_time - float(data.get("started_at", 0))
             if not 0 <= age <= max_age:
                 age = None
     except (OSError, ValueError, TypeError):
@@ -3937,8 +3938,8 @@ def _same_file(a, b):
 
 
 def _launcher_has_guard(binary_path, marker_bytes):
-    """True when `binary_path` is this running agentbell or an installed copy
-    whose source contains `marker_bytes` (static inspection, no subprocess)."""
+    """True when `binary_path` is this running agentbell or a wrapper/copy
+    whose actual executed module contains `marker_bytes` (no subprocess)."""
     if _same_file(binary_path, __file__):
         return True
     argv0 = sys.argv[0] if sys.argv and sys.argv[0] else ""
@@ -3952,32 +3953,51 @@ def _launcher_has_guard(binary_path, marker_bytes):
         return False
     if marker_bytes in raw:
         return True
-    prefixes = [os.path.dirname(os.path.dirname(real))]
+    # A standalone copy of agentbell.py embeds cmd_hook directly: if it lacked
+    # marker_bytes above, it is an older standalone copy regardless of nearby
+    # site-packages directories.
+    if b"def cmd_hook(" in raw or b"agentbell" not in raw:
+        return False
+    candidates = []
     if raw.startswith(b"#!"):
         first_line = raw.splitlines()[0][2:].strip().decode("utf-8", "replace")
         shebang_parts = first_line.split()
-        if shebang_parts and os.path.isabs(shebang_parts[0]):
-            prefixes.append(os.path.dirname(os.path.dirname(shebang_parts[0])))
-    candidates = []
-    for pref in prefixes:
-        if not pref:
-            continue
-        candidates.append(os.path.join(pref, "agentbell.py"))
-        candidates.append(os.path.join(pref, "Lib", "site-packages", "agentbell.py"))
-        lib_dir = os.path.join(pref, "lib")
-        try:
-            for entry in os.listdir(lib_dir):
-                candidates.append(os.path.join(lib_dir, entry, "site-packages", "agentbell.py"))
-        except OSError:
-            pass
-    for mod_path in candidates:
+        interp = shebang_parts[0] if shebang_parts else ""
+        if os.path.basename(interp) == "env" and len(shebang_parts) > 1:
+            interp = shutil.which(shebang_parts[1]) or ""
+        if interp and os.path.isabs(interp) and os.path.exists(interp):
+            interp_dir = os.path.dirname(os.path.abspath(interp))
+            pref = os.path.dirname(interp_dir)
+            ver_match = re.match(r"python(\d+\.\d+)", os.path.basename(interp).lower())
+            if ver_match:
+                candidates.append(
+                    os.path.join(pref, "lib", f"python{ver_match.group(1)}",
+                                 "site-packages", "agentbell.py"))
+            else:
+                candidates.append(os.path.join(pref, "Lib", "site-packages", "agentbell.py"))
+                lib_dir = os.path.join(pref, "lib")
+                try:
+                    for entry in sorted(os.listdir(lib_dir)):
+                        if entry.lower().startswith("python"):
+                            candidates.append(
+                                os.path.join(lib_dir, entry, "site-packages", "agentbell.py"))
+                except OSError:
+                    pass
+    elif real.lower().endswith(".exe"):
+        pref = os.path.dirname(os.path.dirname(real))
+        if pref:
+            candidates.append(os.path.join(pref, "Lib", "site-packages", "agentbell.py"))
+    existing_mods = [p for p in candidates if os.path.isfile(p)]
+    if not existing_mods:
+        return False
+    for mod_path in existing_mods:
         try:
             with open(mod_path, "rb") as fh:
-                if marker_bytes in fh.read(2 * 1024 * 1024):
-                    return True
+                if marker_bytes not in fh.read(2 * 1024 * 1024):
+                    return False
         except OSError:
-            continue
-    return False
+            return False
+    return True
 
 
 def _command_has_hook_guard(command, expected_agent, marker_bytes):
@@ -6081,11 +6101,11 @@ def _detect_cursor():
     return _is_cursor_agent_binary(shutil.which("agent"))
 
 
-def _cursor_result(project, add):
+def _cursor_result(project, add, clean_legacy_rule=True):
     path = cursor_hooks_path()
     event_hooks = cursor_event_hooks()
-    rule_path = _cursor_legacy_rule_path(project)
-    rule_state = _cursor_legacy_rule_state(project)
+    rule_path = _cursor_legacy_rule_path(project) if clean_legacy_rule else None
+    rule_state = _cursor_legacy_rule_state(project) if clean_legacy_rule else "absent"
     proj_dir = _project_dir(project)
     if add:
         if rule_state == "conflict":
@@ -6203,6 +6223,7 @@ AGENT_SPECS = {
         "detect": _detect_cursor,
         "path": lambda project: cursor_hooks_path(),
         "install": _cursor_result,
+        "uninstall_global": lambda: _cursor_result(None, False, clean_legacy_rule=False),
         "status": lambda project: _file_contains_our_hook(cursor_hooks_path()),
     },
     "windsurf": {
@@ -7694,7 +7715,8 @@ def _agent_hook_entries():
         entries.append({
             "kind": "hooks", "label": f"{agent} hooks in {path}",
             "action": "remove the agentbell hooks (your other settings stay)",
-            "apply": lambda s=spec: s["install"](None, add=False),
+            "apply": lambda s=spec: (s["uninstall_global"]() if "uninstall_global" in s
+                                     else s["install"](None, add=False)),
             # hooks the user wrote still run agentbell after the removal
             "still": lambda s=spec: s["status"](None),
         })
@@ -9956,6 +9978,9 @@ def cmd_notify(args):
         raise SystemExit(3)
 
 
+_LAST_HOOK_RAW = {}
+
+
 def read_hook_payload(stream=None, raw=None):
     """The host's hook JSON, read from stdin within a short bounded deadline.
 
@@ -9968,6 +9993,7 @@ def read_hook_payload(stream=None, raw=None):
     if raw is None:
         raw = _read_ready_text(sys.stdin if stream is None else stream)
     raw = (raw or "").strip()
+    _LAST_HOOK_RAW["text"] = raw
     if not raw:
         return {}
     try:
@@ -10102,24 +10128,24 @@ def _cursor_turn_ids(payload):
     return (fallback or None), False
 
 
-def _running_under_cursor_host(payload, stream=None):
+def _running_under_cursor_host(payload, raw=""):
     """True when Cursor's hook executor ran a hook imported from Claude settings.
 
-    Cursor injects `cursor_version` into every hook JSON payload and
-    `CURSOR_VERSION` into the hook environment. Checking the parsed payload
-    first preserves real Claude Code sessions even inside a terminal that
-    exports CURSOR_VERSION, while falling back to CURSOR_VERSION when a large
-    prompt truncated stdin on a non-TTY pipe.
+    Requires positive Cursor-specific evidence on stdin: `cursor_version` on a
+    parsed payload, or Cursor's `cursor_version` / (`conversation_id` +
+    `generation_id` alongside `CURSOR_VERSION`) on a truncated >64 KiB payload.
+    An inherited `CURSOR_VERSION` alone never suppresses a real Claude Code
+    session whose stdin was empty or carried Claude's own schema.
     """
     if isinstance(payload, dict) and payload:
         return bool(_scope_token(payload.get("cursor_version")))
-    stdin = sys.stdin if stream is None else stream
-    try:
-        if stdin.isatty():
-            return False
-    except Exception:  # noqa: BLE001
-        pass
-    return bool(os.environ.get("CURSOR_VERSION", "").strip())
+    if not raw:
+        return False
+    if '"cursor_version"' in raw:
+        return True
+    return (bool(os.environ.get("CURSOR_VERSION", "").strip())
+            and '"conversation_id"' in raw
+            and '"generation_id"' in raw)
 
 
 def _hook_cwd(args, payload):
@@ -10232,8 +10258,10 @@ def cmd_hook(args):
     hook_cwd = args.cwd
     try:
         hook_deadline = time.time() + HOOK_SEND_BUDGET_SECONDS
+        _LAST_HOOK_RAW.clear()
         payload = read_hook_payload()
-        if args.agent == "claude" and not args.force and _running_under_cursor_host(payload):
+        raw_stdin = _LAST_HOOK_RAW.pop("text", "")
+        if args.agent == "claude" and not args.force and _running_under_cursor_host(payload, raw_stdin):
             raise SystemExit(0)
         hook_cwd = _hook_cwd(args, payload)
         session_id = _hook_session(payload)

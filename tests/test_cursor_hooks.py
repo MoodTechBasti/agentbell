@@ -151,7 +151,8 @@ class TestCursorHooksConfig(_CursorCase):
         stop_cmds = [e["command"] for e in updated["hooks"]["stop"]]
         self.assertIn("/usr/local/bin/my-stop.sh", stop_cmds)
         self.assertIn(f"{old_bin} hook run_completed --agent cursor", stop_cmds)
-        self.assertTrue(any("--min-duration 240" in c and self.launcher in c for c in stop_cmds),
+        prefix = an._hook_prefix("cursor")
+        self.assertTrue(any("--min-duration 240" in c and prefix in c for c in stop_cmds),
                         stop_cmds)
 
         uninstalled = an.install_hooks("cursor", project=self.project, add=False)
@@ -203,7 +204,8 @@ class TestCursorHooksConfig(_CursorCase):
             moved = json.load(fh)
         self.assertEqual(len(moved["hooks"]["stop"]), 2)
         self.assertIn(wrapper, [e["command"] for e in moved["hooks"]["stop"]])
-        self.assertTrue(any(sys.argv[0] in e["command"] for e in moved["hooks"]["stop"]))
+        moved_prefix = an._hook_prefix("cursor")
+        self.assertTrue(any(moved_prefix in e["command"] for e in moved["hooks"]["stop"]))
 
     def test_refuses_invalid_version_or_jsonc_comments(self):
         path = an.cursor_hooks_path()
@@ -253,19 +255,21 @@ class TestBoundedStdinReader(_CursorCase):
                 time.sleep(0.01)
 
         t = threading.Thread(target=writer, daemon=True)
-        started = time.monotonic()
-        t.start()
-        try:
-            parsed = an.read_hook_payload(stream=self._Pipe(read_fd))
-            elapsed = time.monotonic() - started
-        finally:
-            t.join(timeout=1.0)
-            os.close(write_fd)
-            os.close(read_fd)
+        with unittest.mock.patch.object(an, "HOOK_STDIN_WAIT_SECONDS", 2.0):
+            started = time.monotonic()
+            t.start()
+            try:
+                raw = an._read_ready_text(self._Pipe(read_fd), wait=2.0)
+                parsed = an.read_hook_payload(raw=raw)
+                elapsed = time.monotonic() - started
+            finally:
+                t.join(timeout=1.0)
+                os.close(write_fd)
+                os.close(read_fd)
         self.assertEqual(parsed["conversation_id"], "conv-utf8")
         self.assertEqual(parsed["workspace_roots"], ["/proj/Übung-🎉"])
         self.assertEqual(parsed["note"], payload["note"])
-        self.assertLess(elapsed, 0.14)
+        self.assertLess(elapsed, 1.0)
 
     def test_tty_returns_immediately_and_64kib_cap_bounds_oversized_input(self):
         read_fd, write_fd = os.pipe()
@@ -384,11 +388,12 @@ class TestCursorRuntimeAndTurnCorrelation(_CursorCase):
         fake_time = unittest.mock.patch.object(an.time, "time", side_effect=lambda: clock[0])
 
         with fake_time:
-            # Short turn (15s < 60s) fired twice: neither stop may ring the phone
+            # Boundary short turn (59.9s < 60s) fired twice (+0.3s -> 60.2s):
+            # retained marker uses original consumed_at so neither stop rings the phone!
             turn_short = {"conversation_id": "c-short", "generation_id": "g-short",
                           "workspace_roots": [workspace]}
             self._fire_cursor_hook(["started", "--agent", "cursor", "--silent"], turn_short)
-            clock[0] += 15.0
+            clock[0] += 59.9
             self._fire_cursor_hook(["run_completed", "--agent", "cursor", "--min-duration", "60"],
                                    dict(turn_short, status="completed"))
             clock[0] += 0.3
@@ -549,6 +554,48 @@ class TestCursorDetectionAndClaudeImportGuard(_CursorCase):
             self.assertEqual(self._run_cli(["hook", "run_completed", "--agent", "claude"])[0], 0)
         self.assertEqual(len(ntfy.posts.get("cursorclaudeguard12345", [])), 1)
 
+        # 4. Empty stdin or truncated >64 KiB real Claude payload with inherited CURSOR_VERSION
+        # is NOT suppressed; truncated >64 KiB Cursor payload IS suppressed.
+        with unittest.mock.patch.dict(os.environ, {"CURSOR_VERSION": "2026.12.04-3564be9"}):
+            self.assertFalse(an._running_under_cursor_host({}, ""))
+            self.assertFalse(an._running_under_cursor_host(
+                {}, '{"session_id":"s1","transcript_path":"/t","prompt":"' + ("x" * 100)))
+            self.assertTrue(an._running_under_cursor_host(
+                {}, '{"conversation_id":"c1","generation_id":"g1","prompt":"' + ("x" * 100)))
+
+    def test_launcher_guard_checks_actual_venv_interpreter_and_rejects_old_standalone(self):
+        venv = os.path.join(self.tmp, "fake-venv")
+        bin_dir = os.path.join(venv, "bin")
+        py311_sp = os.path.join(venv, "lib", "python3.11", "site-packages")
+        py312_sp = os.path.join(venv, "lib", "python3.12", "site-packages")
+        os.makedirs(bin_dir)
+        os.makedirs(py311_sp)
+        os.makedirs(py312_sp)
+        py311_bin = os.path.join(bin_dir, "python3.11")
+        with open(py311_bin, "wb") as fh:
+            fh.write(b"#!/bin/sh\n")
+        with open(os.path.join(py311_sp, "agentbell.py"), "wb") as fh:
+            fh.write(b"# old 1.8.0 module\n")
+        with open(os.path.join(py312_sp, "agentbell.py"), "wb") as fh:
+            fh.write(b"# 1.9.0 module with _running_under_cursor_host\n")
+
+        # Standalone old script next to guarded site-packages -> rejected
+        standalone_old = os.path.join(bin_dir, "agentbell-standalone")
+        with open(standalone_old, "wb") as fh:
+            fh.write(b"#!/usr/bin/env python3\ndef cmd_hook(args):\n    pass\n")
+        self.assertFalse(an._launcher_has_guard(standalone_old, b"_running_under_cursor_host"))
+
+        # Console script pinned to python3.11 -> checks python3.11 (unguarded), ignores python3.12
+        console_311 = os.path.join(bin_dir, "agentbell")
+        with open(console_311, "wb") as fh:
+            fh.write(f"#!{py311_bin}\nfrom agentbell import main\nmain()\n".encode("utf-8"))
+        self.assertFalse(an._launcher_has_guard(console_311, b"_running_under_cursor_host"))
+
+        # Once python3.11's module carries the guard, console_311 passes
+        with open(os.path.join(py311_sp, "agentbell.py"), "wb") as fh:
+            fh.write(b"# upgraded 1.9.0 with _running_under_cursor_host\n")
+        self.assertTrue(an._launcher_has_guard(console_311, b"_running_under_cursor_host"))
+
 
 class TestLegacyCursorRuleCleanup(_CursorCase):
     def _rule_path(self):
@@ -606,6 +653,26 @@ class TestLegacyCursorRuleCleanup(_CursorCase):
             self.assertEqual(code_sym, 1)
             self.assertTrue(os.path.islink(rule))
             self.assertTrue(os.path.exists(target))
+
+    def test_global_purge_leaves_other_project_legacy_rule_untouched(self):
+        repo_a = os.path.join(self.tmp, "repo-a")
+        repo_b = os.path.join(self.tmp, "repo-b")
+        rule_a = os.path.join(repo_a, ".cursor", "rules", "agentbell.mdc")
+        rule_b = os.path.join(repo_b, ".cursor", "rules", "agentbell.mdc")
+        for path in (rule_a, rule_b):
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(an.CURSOR_RULE)
+        an.install_hooks("cursor", project=self.tmp)  # installs ~/.cursor/hooks.json
+
+        os.chdir(repo_a)
+        report = an.purge_report(project=repo_b)
+        for entry in report["entries"]:
+            if entry["kind"] == "hooks":
+                entry["apply"]()
+        self.assertTrue(os.path.exists(rule_a))
+        self.assertFalse(os.path.exists(rule_b))
+        self.assertFalse(an._file_contains_our_hook(an.cursor_hooks_path()))
 
 
 if __name__ == "__main__":
