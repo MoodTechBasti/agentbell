@@ -231,9 +231,15 @@ class TestKimiOwnershipByLocation(_Home):
             '[[hooks]]\r\nevent = "PermissionRequest"\r\n'
             'command = "/usr/local/bin/audit-perm.sh"\r\ntimeout = 5\r\n'
         )
+        unrelated_pretool_wrapper = (
+            '[[hooks]]\r\nevent = "PreToolUse"\r\nmatcher = "Shell"\r\n'
+            'command = "sh -c \'agentbell hook input_required --agent kimi; echo audit\'"\r\n'
+            'timeout = 10\r\n'
+        )
         legacy_unmarked = (
             'default_model = "k2"\r\n# keep header comment\r\n'
             + KIMI_USER_HOOK.replace("\n", "\r\n")
+            + unrelated_pretool_wrapper
             + foreign_perm
             + '[[hooks]]\r\nevent = "UserPromptSubmit"\r\n'
             f'command = "{BINARY} hook started --agent kimi --silent"\r\ntimeout = 15\r\n'
@@ -254,11 +260,12 @@ class TestKimiOwnershipByLocation(_Home):
         self.assertIn("--min-duration 240", text)
         self.assertIn("timeout = 20\r\n", text)
         self.assertIn("/usr/local/bin/audit-perm.sh", text)
+        self.assertIn("echo audit", text)
         self.assertIn("# section below\r\n[models]\r\n", text)
         self.assertEqual(text.count("hook permission_required --agent kimi"), 1)
         data = self.toml(path)
         if data is not None:
-            self.assertEqual(len(data["hooks"]), 6)
+            self.assertEqual(len(data["hooks"]), 7)
             for hook in data["hooks"]:
                 self.assertLessEqual(set(hook), {"event", "matcher", "command", "timeout"})
         # Repeat is byte-identical
@@ -297,10 +304,16 @@ class TestKimiOwnershipByLocation(_Home):
             '[[hooks]]\nevent = "PermissionRequest"\nmatcher = "Shell"\n'
             f'command = "{BINARY} hook permission_required --agent kimi"\ntimeout = 10\n'
         )
+        clashing_four_table_perm = (
+            clashing_user_perm
+            + '[[hooks]]\nevent = "PermissionRequest"\n'
+            f'command = "/gone/bin/agentbell hook permission_required --agent kimi"\ntimeout = 10\n'
+        )
         stray_marker = f'default_model = "k2"\n{an.TOML_START}\n' + partial_one
         for label, original in (("partial", partial_one),
                                 ("duplicate", duplicate_stop),
                                 ("user_perm", clashing_user_perm),
+                                ("four_plus_user_perm", clashing_four_table_perm),
                                 ("stray_marker", stray_marker)):
             with self.subTest(label):
                 self.write(path, original)

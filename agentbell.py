@@ -5426,31 +5426,27 @@ def _upgrade_unmarked_kimi_hooks(path, text, eol):
     install. Ambiguous unmarked agentbell hook tables are refused unchanged."""
     block = kimi_hooks_block()
     owned = {_toml_hook_key(chunk) for chunk in _iter_toml_chunks(block)} - {None}
+    owned_events = {key[1] for key in owned}
     perm_key = ("[[hooks]]", "PermissionRequest", "*", "permission_required", "kimi")
     legacy = owned - {perm_key}
     chunks = list(_iter_toml_chunks(text))
     hits = [(idx, _toml_hook_key(chunk)) for idx, chunk in enumerate(chunks)
             if _toml_hook_key(chunk) in owned]
     keys = [key for _idx, key in hits]
-    has_wrapper = any(
-        _OUR_HOOK_RE.search(command) and not _is_our_hook_command(command)
-        for chunk in chunks
-        for command in map(_toml_unquote, _toml_command_values(chunk))
-    )
-    has_other_perm = False
+    has_slot_collision = False
     for chunk in chunks:
-        if _chunk_header(chunk) != "[[hooks]]" or _toml_hook_key(chunk) == perm_key:
+        if _chunk_header(chunk) != "[[hooks]]" or _toml_hook_key(chunk) in owned:
             continue
         ev = re.search(r"(?m)^[ \t]*event[ \t]*=[ \t]*(.*?)\s*$", chunk)
-        if (ev and _toml_unquote(ev.group(1)) == "PermissionRequest"
+        event_name = _toml_unquote(ev.group(1)) if ev else None
+        if ((event_name is None or event_name in owned_events)
                 and any(_OUR_HOOK_RE.search(_toml_unquote(v))
                         for v in _toml_command_values(chunk))):
-            has_other_perm = True
+            has_slot_collision = True
             break
-    if len(keys) == len(owned) and set(keys) == owned and not has_wrapper:
+    if len(keys) == len(owned) and set(keys) == owned and not has_slot_collision:
         return _repair_unmarked_hooks("kimi", path, text, eol, block)
-    if (len(keys) == len(legacy) and set(keys) == legacy
-            and not has_wrapper and not has_other_perm):
+    if len(keys) == len(legacy) and set(keys) == legacy and not has_slot_collision:
         def repair(match):
             rest = _hook_after_gone_file(_toml_unquote(match.group(2)))
             if rest is None:
