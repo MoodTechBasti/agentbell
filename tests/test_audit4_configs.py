@@ -94,7 +94,8 @@ def _kimi_tables(prefix):
         "timeout = 10\r\n\r\n"
         for event, rest in (("UserPromptSubmit", "hook started --agent kimi --silent"),
                             ("Stop", "hook run_completed --agent kimi --min-duration 60"),
-                            ("StopFailure", "hook run_failed --agent kimi")))
+                            ("StopFailure", "hook run_failed --agent kimi"),
+                            ("PermissionRequest", "hook permission_required --agent kimi")))
 
 
 def _codex_table(prefix):

@@ -3869,6 +3869,8 @@ def _parse_our_hook_command(command):
                 rest = rest[1:]
             elif rest[0] == "--min-duration" and rest[1:2] and rest[1].isdigit():
                 rest = rest[2:]
+            elif rest[0] == "--no-dedupe" and (parts[2], parts[4]) == ("permission_required", "claude"):
+                rest = rest[1:]
             else:
                 break
         if not rest:
@@ -4145,10 +4147,16 @@ def claude_event_hooks():
         "Notification": [{"matcher": "agent_needs_input",
                           "hooks": [{"type": "command", "async": True,
                                      "command": _hook_command("input_required", "claude")}]},
-                         # "A permission dialog is shown" (code.claude.com/docs/en/hooks.md)
+                         # "A permission dialog is shown" (code.claude.com/docs/en/hooks).
+                         # Single Claude permission source: PermissionRequest omits sandbox
+                         # network prompts and shares no request key with Notification, so
+                         # wiring both would double-ring after 6s. Notification fires once
+                         # per dialog; --no-dedupe keeps two separate prompts in the same
+                         # repo within 5s from collapsing into one push.
                          {"matcher": "permission_prompt",
                           "hooks": [{"type": "command", "async": True,
-                                     "command": _hook_command("permission_required", "claude")}]}],
+                                     "command": _hook_command("permission_required", "claude")
+                                                + " --no-dedupe"}]}],
     }
 
 
@@ -5376,6 +5384,16 @@ def kimi_mcp_path(project=None):
     return os.path.join(kimi_home_dir(), "mcp.json")
 
 
+def _kimi_permission_table():
+    permission = f"{_hook_prefix('kimi')} hook permission_required --agent kimi"
+    return "\n".join([
+        "[[hooks]]",
+        'event = "PermissionRequest"',
+        f"command = {toml_string(permission)}",
+        "timeout = 10",
+    ]) + "\n"
+
+
 def kimi_hooks_block():
     """Kimi's [[hooks]] tables accept ONLY event/matcher/command/timeout -
     any other key (async) makes it refuse to load the whole config."""
@@ -5397,8 +5415,67 @@ def kimi_hooks_block():
         'event = "StopFailure"',
         f"command = {toml_string(failed)}",
         "timeout = 10",
+        _kimi_permission_table().rstrip("\n"),
         TOML_END,
     ]) + "\n"
+
+
+def _upgrade_unmarked_kimi_hooks(path, text, eol):
+    """Upgrade an unambiguous unmarked 3-table Kimi install by adding only the
+    missing PermissionRequest slot, or repair a complete 4-table unmarked
+    install. Ambiguous unmarked agentbell hook tables are refused unchanged."""
+    block = kimi_hooks_block()
+    owned = {_toml_hook_key(chunk) for chunk in _iter_toml_chunks(block)} - {None}
+    owned_events = {key[1] for key in owned}
+    perm_key = ("[[hooks]]", "PermissionRequest", "*", "permission_required", "kimi")
+    legacy = owned - {perm_key}
+    chunks = list(_iter_toml_chunks(text))
+    hits = [(idx, _toml_hook_key(chunk)) for idx, chunk in enumerate(chunks)
+            if _toml_hook_key(chunk) in owned]
+    keys = [key for _idx, key in hits]
+    has_slot_collision = False
+    for chunk in chunks:
+        if _chunk_header(chunk) != "[[hooks]]" or _toml_hook_key(chunk) in owned:
+            continue
+        ev = re.search(r"(?m)^[ \t]*event[ \t]*=[ \t]*(.*?)\s*$", chunk)
+        event_name = _toml_unquote(ev.group(1)) if ev else None
+        if ((event_name is None or event_name in owned_events)
+                and any(_OUR_HOOK_RE.search(_toml_unquote(v))
+                        for v in _toml_command_values(chunk))):
+            has_slot_collision = True
+            break
+    if len(keys) == len(owned) and set(keys) == owned and not has_slot_collision:
+        return _repair_unmarked_hooks("kimi", path, text, eol, block)
+    if len(keys) == len(legacy) and set(keys) == legacy and not has_slot_collision:
+        def repair(match):
+            rest = _hook_after_gone_file(_toml_unquote(match.group(2)))
+            if rest is None:
+                return match.group(0)
+            return match.group(1) + toml_string(f"{_hook_prefix('kimi')} {' '.join(rest)}")
+
+        repaired = False
+        for idx, _key in hits:
+            updated = re.sub(r"(?m)^([ \t]*command[ \t]*=[ \t]*)(.*?)[ \t]*$",
+                             repair, chunks[idx], count=1)
+            if updated != chunks[idx]:
+                chunks[idx] = updated
+                repaired = True
+        last_idx = hits[-1][0]
+        lines = chunks[last_idx].splitlines(keepends=True)
+        last_key = max(i for i, line in enumerate(lines) if _strip_toml_comment(line).strip())
+        head = "".join(lines[:last_key + 1])
+        tail = "".join(lines[last_key + 1:])
+        if not head.endswith("\n"):
+            head += "\n"
+        chunks[last_idx] = head + _kimi_permission_table() + tail
+        _write_toml(path, "".join(chunks), eol)
+        note = ("kimi: added the missing PermissionRequest hook"
+                + (" and updated gone hook paths" if repaired else "")
+                + " in place (agentbell markers were already gone)")
+        return {"changed": True, "notes": [note]}
+    return {"changed": False, "refused": True,
+            "notes": ["kimi: found unmarked agentbell hook tables in an incomplete or "
+                      "ambiguous layout; left the file unchanged"]}
 
 
 def install_kimi_hooks():
@@ -5407,9 +5484,10 @@ def install_kimi_hooks():
     text, eol = "", os.linesep
     if os.path.exists(path):
         text, eol = _read_toml(path)
-        if TOML_START in text:
-            if TOML_END not in text:
-                return {"changed": False,
+        if TOML_START in text or TOML_END in text:
+            if (text.count(TOML_START) != 1 or text.count(TOML_END) != 1
+                    or text.index(TOML_END) < text.index(TOML_START)):
+                return {"changed": False, "refused": True,
                         "notes": ["kimi: found an agentbell marker without its end marker; "
                                   "skipped to avoid breaking config"]}
             block = _with_tuned_min_duration(
@@ -5425,7 +5503,7 @@ def install_kimi_hooks():
     # twice. Uninstall removes those tables (_drop_unmarked_hooks).
     state = _unmarked_hook_state(text, kimi_hooks_block())
     if state == "ours":
-        return _repair_unmarked_hooks("kimi", path, text, eol, kimi_hooks_block())
+        return _upgrade_unmarked_kimi_hooks(path, text, eol)
     if state:
         return {"changed": False, "notes": [_unmarked_hooks_note("kimi", state)]}
     clash = _toml_array_clash(text, [("hooks",)])
@@ -5844,10 +5922,13 @@ def _install_and_report(agent, project=None, add=True, indent=""):
     elif result["changed"]:
         print(f"{indent}installed hooks for {agent}: {result['path']}")
     else:
-        print(indent + _unchanged_install_line(agent, project))
-        # a refused config (TOML clash, stray rule-file marker) fails like a
-        # refused JSONC settings.json does
-        ok = _hooks_in_place(agent, project)
+        if result.get("refused"):
+            print(f"{indent}hooks for {agent} NOT changed (nothing changed)")
+        else:
+            print(indent + _unchanged_install_line(agent, project))
+            # a refused config (TOML clash, stray rule-file marker) fails like a
+            # refused JSONC settings.json does
+            ok = _hooks_in_place(agent, project)
     for note in result.get("notes", []):
         print(f"{indent}  note: {note}")
     return ok
@@ -9062,8 +9143,8 @@ def cmd_init(args):
         suffix = f" [{default}]" if default else ""
         return input(f"{prompt}{suffix}: ").strip() or default
 
-    print("agentbell setup")
-    print("==================")
+    print("agentbell init")
+    print("==============")
     ntfy = cfg.data["ntfy"]
     # Re-init is the documented way to add Telegram. The values already in
     # the config are the defaults. Forcing ntfy.sh here kept a self-hosted
@@ -9455,7 +9536,7 @@ def _hook_session(payload):
 
 
 def run_hook(cfg, event, agent, cwd=None, duration=None, force=False, silent=False,
-             min_duration=None, session_id=None):
+             min_duration=None, session_id=None, dedupe=True):
     deadline = time.time() + HOOK_SEND_BUDGET_SECONDS
     spec = HOOK_EVENTS[event]
     validate_agent_name(agent)
@@ -9490,7 +9571,7 @@ def run_hook(cfg, event, agent, cwd=None, duration=None, force=False, silent=Fal
     # emitting session-idle twice, parallel sessions dying on one outage, a
     # double integration) - one buzz carries all of it. Recorded, never
     # silent: `verify` counts these and still flags a double integration.
-    if not force and not claim_hook_send(agent, f"hook.{event}", message):
+    if dedupe and not force and not claim_hook_send(agent, f"hook.{event}", message):
         write_history({"event": "hook.skipped_duplicate", "agent": agent,
                        "project": project,
                        "source_event": f"hook.{event}", "message": message,
@@ -9527,11 +9608,15 @@ def cmd_hook(args):
         raise SystemExit(0)
     try:
         payload = read_hook_payload()
+        dedupe = not (getattr(args, "no_dedupe", False)
+                      and event == "permission_required"
+                      and args.agent == "claude")
         run_hook(Config(), event, args.agent,
                  cwd=args.cwd or (payload.get("cwd") if isinstance(payload.get("cwd"), str) else None),
                  duration=args.duration, force=args.force, silent=args.silent,
                  min_duration=args.min_duration,
-                 session_id=_hook_session(payload))
+                 session_id=_hook_session(payload),
+                 dedupe=dedupe)
     # A hook must never fail the agent's turn, and Config() reports an
     # unreadable config as SystemExit - but the failure must stay visible.
     except (Exception, SystemExit) as exc:  # noqa: BLE001
@@ -10564,6 +10649,7 @@ def build_parser():
     p_hook.add_argument("--force", action="store_true",
                         help="send anyway: ignore quiet hours, --min-duration and the "
                              "duplicate check")
+    p_hook.add_argument("--no-dedupe", action="store_true", help=argparse.SUPPRESS)
     p_hook.set_defaults(func=cmd_hook)
 
     p_ask = sub.add_parser(

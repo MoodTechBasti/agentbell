@@ -210,12 +210,16 @@ class TestClaudePermissionPrompt(_HomeCase):
         path = an.claude_settings_path()
         self.assertTrue(an.install_hooks("claude")["changed"])
         wired = self._notification(path)
-        self.assertIn(("permission_prompt",
-                       an._hook_command("permission_required", "claude")), wired)
+        expected = an._hook_command("permission_required", "claude") + " --no-dedupe"
+        self.assertIn(("permission_prompt", expected), wired)
+        # Notification remains the single Claude permission source (no PermissionRequest)
+        self.assertNotIn("PermissionRequest", json.loads(self._read(path))["hooks"])
         entry = [e for g in json.loads(self._read(path))["hooks"]["Notification"]
                  if g["matcher"] == "permission_prompt" for e in g["hooks"]][0]
         self.assertIs(entry["async"], True)
+        before = self._read(path)
         self.assertFalse(an.install_hooks("claude")["changed"])
+        self.assertEqual(self._read(path), before)
         result = an.install_hooks("claude", add=False)
         self.assertTrue(result["changed"])
         self.assertEqual(result["notes"], [])
@@ -230,9 +234,22 @@ class TestClaudePermissionPrompt(_HomeCase):
         self.assertEqual(sorted(m for m, _c in self._notification(path)),
                          ["agent_needs_input", "permission_prompt"])
 
+    def test_v180_permission_hook_upgrades_in_place_without_duplication(self):
+        hooks = an.claude_event_hooks()
+        for group in hooks["Notification"]:
+            if group["matcher"] == "permission_prompt":
+                group["hooks"][0]["command"] = an._hook_command("permission_required", "claude")
+        path = self._write(".claude/settings.json", json.dumps({"hooks": hooks}))
+        self.assertTrue(an.install_hooks("claude")["changed"])
+        perm_cmds = [c for m, c in self._notification(path) if m == "permission_prompt"]
+        self.assertEqual(perm_cmds,
+                         [an._hook_command("permission_required", "claude") + " --no-dedupe"])
+
     def test_a_user_written_permission_prompt_hook_survives(self):
         user = "afplay ping.aiff; agentbell hook permission_required --agent claude"
         mine = "agentbell hook input_required --agent claude"
+        misplaced_flag = "agentbell hook run_completed --agent claude --no-dedupe"
+        self.assertIsNone(an._parse_our_hook_command(misplaced_flag))
         path = self._write(".claude/settings.json", json.dumps({"hooks": {"Notification": [
             {"matcher": "permission_prompt", "hooks": [{"type": "command", "command": mine}]}]}}))
         an.install_hooks("claude")
@@ -245,6 +262,80 @@ class TestClaudePermissionPrompt(_HomeCase):
         an.install_hooks("claude", add=False)
         self.assertEqual(sorted(self._notification(path)),
                          [("permission_prompt", user), ("permission_prompt", mine)])
+
+    def test_windows_spaced_path_stays_owned_with_no_dedupe(self):
+        argv = ["C:\\Users\\Jo Do\\AppData\\Scripts\\agentbell.exe"]
+        with unittest.mock.patch.object(an, "agentbell_command", lambda: argv), \
+                unittest.mock.patch.object(an.os, "name", "nt"):
+            hooks = an.claude_event_hooks()
+        perm = [e["command"] for g in hooks["Notification"]
+                if g["matcher"] == "permission_prompt" for e in g["hooks"]][0]
+        self.assertEqual(
+            perm,
+            '"C:/Users/Jo Do/AppData/Scripts/agentbell.exe" '
+            'hook permission_required --agent claude --no-dedupe',
+        )
+        self.assertEqual(an._parse_our_hook_command(perm), ("permission_required", "claude"))
+
+    def test_two_rapid_claude_permission_dialogs_both_deliver_while_lifecycle_dedupes(self):
+        cfg_path = os.path.join(self.tmp, "config.json")
+        state_path = os.path.join(self.tmp, "state")
+        cfg = an.default_config()
+        cfg["ntfy"].update({"server": "http://127.0.0.1:9", "topic": "pr1-claude-perm-0123456789"})
+        an.write_json_atomic(cfg_path, cfg, mode=0o600)
+        sent = []
+
+        def fake_publish(_cfg, channel, item, timeout=10.0):
+            sent.append((channel, item["message"]))
+            return {"channel": channel, "ok": True}
+
+        now = [1_800_000_000.0]
+        fake_time = unittest.mock.MagicMock(wraps=an.time)
+        fake_time.time.side_effect = lambda: now[0]
+        payload = json.dumps({
+            "session_id": "sess-claude-1",
+            "cwd": self.tmp,
+            "hook_event_name": "Notification",
+            "notification_type": "permission_prompt",
+            "message": "Claude needs your permission",
+        })
+        with unittest.mock.patch.dict(os.environ, {
+                an.CONFIG_FILE_ENV: cfg_path,
+                an.STATE_DIR_ENV: state_path}), \
+                unittest.mock.patch.object(an, "HOOK_DEDUPE_WINDOW_SECONDS", 5.0), \
+                unittest.mock.patch.object(an, "_publish_channel", fake_publish), \
+                unittest.mock.patch.object(an, "time", fake_time):
+            # Two distinct Claude permission dialogs 1s apart with identical text: both deliver.
+            for step in (0.0, 1.0):
+                now[0] = 1_800_000_000.0 + step
+                with unittest.mock.patch.object(an, "read_hook_payload",
+                                                return_value=json.loads(payload)):
+                    code, out, err = self._run(
+                        an.main,
+                        ["hook", "permission_required", "--agent", "claude", "--no-dedupe"],
+                    )
+                self.assertEqual((code, out, err), (0, "", ""))
+            self.assertEqual(len(sent), 2)
+
+            # General lifecycle dedupe (even if --no-dedupe is passed) and non-Claude
+            # permission hooks remain suppressed within the 5s text-dedupe window.
+            base_t = 1_800_000_020.0
+            for argv in (
+                ["hook", "run_completed", "--agent", "claude", "--no-dedupe"],
+                ["hook", "permission_required", "--agent", "claude"],
+                ["hook", "permission_required", "--agent", "kimi", "--no-dedupe"],
+            ):
+                before = len(sent)
+                for step in (0.0, 1.0):
+                    now[0] = base_t + step
+                    with unittest.mock.patch.object(an, "read_hook_payload",
+                                                    return_value={"cwd": self.tmp}):
+                        code, out, err = self._run(an.main, argv)
+                    self.assertEqual((code, out, err), (0, "", ""))
+                self.assertEqual(len(sent) - before, 1, argv)
+                base_t += 20.0
+            records = an.read_history(limit=0)
+        self.assertEqual(sum(1 for r in records if r.get("event") == "hook.skipped_duplicate"), 3)
 
 
 class TestTunedMinDuration(_HomeCase):
