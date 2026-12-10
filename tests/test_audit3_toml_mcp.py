@@ -369,6 +369,118 @@ class TestCodexHandWrittenHook(_Home):
         self.assertIn("markers are gone", result["notes"][0])
         self.assertEqual(self.read(path).decode(), self.HOOK)
 
+    def test_old_marked_block_gains_permission_request_and_keeps_config(self):
+        path = an.codex_config_path()
+        prefix = an._hook_prefix("codex")
+        old = (
+            'model = "o3"\r\n\r\n'
+            + an.TOML_START + "\r\n"
+            '[[hooks.UserPromptSubmit]]\r\n[[hooks.UserPromptSubmit.hooks]]\r\n'
+            'type = "command"\r\n'
+            f'command = {an.toml_string(prefix + " hook started --agent codex --silent")}\r\n'
+            'async = true\r\n'
+            '[[hooks.Stop]]\r\n[[hooks.Stop.hooks]]\r\n'
+            'type = "command"\r\n'
+            f'command = {an.toml_string(prefix + " hook run_completed --agent codex --min-duration 180")}\r\n'
+            'async = true\r\n'
+            + an.TOML_END + "\r\n"
+            '# keep this comment\r\n'
+            '[hooks.state]\r\ntrust = "keep"\r\n'
+            '[mcp_servers.agentbell]\r\ncommand = "agentbell"\r\nargs = ["mcp"]\r\n'
+            '[projects."/home/u/x"]\r\ntrust_level = "trusted"\r\n'
+        )
+        self.write(path, old)
+        result = an.install_codex_hooks()
+        self.assertTrue(result["changed"])
+        self.assertTrue(any("/hooks" in n and "trust" in n for n in result["notes"]),
+                        result["notes"])
+        upgraded = self.read(path)
+        self.assertNotIn(b"\n", upgraded.replace(b"\r\n", b""))
+        text = upgraded.decode("utf-8")
+        self.assertIn("hook permission_required --agent codex", text)
+        self.assertIn("--min-duration 180", text)
+        self.assertIn('trust = "keep"', text)
+        self.assertIn("[mcp_servers.agentbell]", text)
+        self.assertIn('[projects."/home/u/x"]', text)
+        self.assertIn("# keep this comment", text)
+        self.assertFalse(an.install_codex_hooks()["changed"])
+        self.assertEqual(self.read(path), upgraded)
+
+    def test_marked_upgrade_does_not_add_permission_next_to_a_plain_table(self):
+        # A `[hooks.PermissionRequest]` table outside the markers makes an
+        # added [[hooks.PermissionRequest]] array invalid TOML.
+        path = an.codex_config_path()
+        old_prefix = "/old/agentbell"
+        old = (
+            '[hooks.PermissionRequest]\r\ncommand = "audit-perm.sh"\r\n\r\n'
+            + an.TOML_START + "\r\n"
+            '[[hooks.UserPromptSubmit]]\r\n[[hooks.UserPromptSubmit.hooks]]\r\n'
+            'type = "command"\r\n'
+            f'command = {an.toml_string(old_prefix + " hook started --agent codex --silent")}\r\n'
+            'async = true\r\n'
+            '[[hooks.Stop]]\r\n[[hooks.Stop.hooks]]\r\n'
+            'type = "command"\r\n'
+            f'command = {an.toml_string(old_prefix + " hook run_completed --agent codex --min-duration 180")}\r\n'
+            'async = true\r\n'
+            + an.TOML_END + "\r\n"
+            '# keep this comment\r\n'
+            '[projects."/home/u/x"]\r\ntrust_level = "trusted"\r\n'
+        )
+        self.write(path, old)
+        result = an.install_codex_hooks()
+        self.assertTrue(result["changed"], result)
+        self.assertTrue(any("invalid TOML" in n for n in result["notes"]), result["notes"])
+        upgraded = self.read(path)
+        self.assertNotIn(b"\n", upgraded.replace(b"\r\n", b""))
+        text = upgraded.decode("utf-8")
+        self.assertEqual(text.count("[hooks.PermissionRequest]"), 1)
+        self.assertNotIn("[[hooks.PermissionRequest]]", text)
+        self.assertEqual(text.count("audit-perm.sh"), 1)
+        self.assertNotIn(old_prefix, text)
+        self.assertIn("--min-duration 180", text)
+        self.assertIn('[projects."/home/u/x"]', text)
+        self.assertIn("# keep this comment", text)
+        if tomllib is not None:
+            tomllib.loads(text)
+        self.assertFalse(an.install_codex_hooks()["changed"])
+        self.assertEqual(self.read(path), upgraded)
+
+    def test_marked_upgrade_keeps_an_agentbell_permission_hook_outside(self):
+        path = an.codex_config_path()
+        old_prefix = "/old/agentbell"
+        current = an._hook_prefix("codex")
+        outside = (
+            "[[hooks.PermissionRequest]]\r\n[[hooks.PermissionRequest.hooks]]\r\n"
+            'type = "command"\r\n'
+            f'command = {an.toml_string(current + " hook permission_required --agent codex")}\r\n'
+            'async = true\r\n'
+        )
+        old = (
+            an.TOML_START + "\r\n"
+            '[[hooks.UserPromptSubmit]]\r\n[[hooks.UserPromptSubmit.hooks]]\r\n'
+            'type = "command"\r\n'
+            f'command = {an.toml_string(old_prefix + " hook started --agent codex --silent")}\r\n'
+            'async = true\r\n'
+            '[[hooks.Stop]]\r\n[[hooks.Stop.hooks]]\r\n'
+            'type = "command"\r\n'
+            f'command = {an.toml_string(old_prefix + " hook run_completed --agent codex")}\r\n'
+            'async = true\r\n'
+            + an.TOML_END + "\r\n\r\n" + outside
+        )
+        self.write(path, old)
+        result = an.install_codex_hooks()
+        self.assertTrue(result["changed"], result)
+        self.assertTrue(any("not added a second time" in n for n in result["notes"]),
+                        result["notes"])
+        text = self.read(path).decode("utf-8")
+        self.assertNotIn(old_prefix, text)
+        self.assertEqual(text.count("hook permission_required --agent codex"), 1)
+        self.assertEqual(text.count("[[hooks.PermissionRequest]]"), 1)
+        self.assertTrue(an.uninstall_codex_hooks())
+        left = self.read(path).decode("utf-8")
+        self.assertEqual(left.count("hook permission_required --agent codex"), 1)
+        self.assertNotIn("hook started --agent codex", left)
+
     def test_uninstall_removes_what_status_counts(self):
         # `agentbell uninstall` lists what status reports; "already gone"
         # for a hook that stays would be a lie

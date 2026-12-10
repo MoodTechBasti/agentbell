@@ -174,6 +174,108 @@ class TestMovedBinary(_Home):
                          _codex_table(an._hook_prefix("codex")) + own)
 
 
+class TestCodexPermissionUpgrade(_Home):
+    """PR 4: unmarked two-event Codex installs gain PermissionRequest in place."""
+
+    def legacy(self, prefix, eol="\r\n"):
+        lines = [
+            'model = "o3"', "",
+            "[[hooks.UserPromptSubmit]]", "[[hooks.UserPromptSubmit.hooks]]",
+            'type = "command"',
+            f"command = {an.toml_string(prefix + ' hook started --agent codex --silent')}",
+            "async = true",
+            "[[hooks.Stop]]", "[[hooks.Stop.hooks]]",
+            'type = "command"',
+            f"command = {an.toml_string(prefix + ' hook run_completed --agent codex --min-duration 60')}",
+            "async = true",
+        ]
+        return eol.join(lines) + eol
+
+    def test_unmarked_two_event_install_gains_permission_request_and_keeps_config(self):
+        path = an.codex_config_path()
+        prefix = an._hook_prefix("codex")
+        original = (
+            self.legacy(prefix).replace("--min-duration 60", "--min-duration 240")
+            + "\r\n# keep this comment\r\n[hooks.state]\r\ntrust = \"keep\"\r\n"
+            "[mcp_servers.agentbell]\r\ncommand = \"agentbell\"\r\nargs = [\"mcp\"]\r\n"
+            "[projects.\"/home/u/x\"]\r\ntrust_level = \"trusted\"\r\n"
+        )
+        self.write(path, original)
+        result = an.install_codex_hooks()
+        self.assertTrue(result["changed"])
+        self.assertTrue(any("PermissionRequest" in n for n in result["notes"]), result["notes"])
+        self.assertTrue(any("/hooks" in n and "trust" in n for n in result["notes"]),
+                        result["notes"])
+        upgraded = self.read(path)
+        self.assertNotIn(b"\n", upgraded.replace(b"\r\n", b""))
+        text = upgraded.decode("utf-8")
+        self.assertIn("hook permission_required --agent codex", text)
+        self.assertIn("--min-duration 240", text)
+        self.assertIn('trust = "keep"', text)
+        self.assertIn("[mcp_servers.agentbell]", text)
+        self.assertIn('[projects."/home/u/x"]', text)
+        self.assertIn("# keep this comment", text)
+        self.assertFalse(an.install_codex_hooks()["changed"])
+        self.assertEqual(self.read(path), upgraded)
+        self.assertTrue(an.uninstall_codex_hooks())
+        left = self.read(path).decode("utf-8")
+        self.assertIn('trust = "keep"', left)
+        self.assertIn("[mcp_servers.agentbell]", left)
+        self.assertIn('[projects."/home/u/x"]', left)
+        self.assertNotIn("hook started --agent codex", left)
+        self.assertNotIn("hook run_completed --agent codex", left)
+        self.assertNotIn("hook permission_required --agent codex", left)
+
+    def test_foreign_permission_slot_survives_upgrade_and_removal(self):
+        path = an.codex_config_path()
+        prefix = an._hook_prefix("codex")
+        foreign = (
+            "[[hooks.PermissionRequest]]\r\n[[hooks.PermissionRequest.hooks]]\r\n"
+            'type = "command"\r\ncommand = "audit-perm.sh"\r\nasync = true\r\n'
+        )
+        original = self.legacy(prefix) + foreign + (
+            '[projects."/home/u/x"]\r\ntrust_level = "trusted"\r\n')
+        self.write(path, original)
+        self.assertTrue(an.install_codex_hooks()["changed"])
+        text = self.read(path).decode("utf-8")
+        self.assertIn("audit-perm.sh", text)
+        self.assertEqual(text.count("hook permission_required --agent codex"), 1)
+        self.assertTrue(an.uninstall_codex_hooks())
+        left = self.read(path).decode("utf-8")
+        self.assertIn("audit-perm.sh", left)
+        self.assertIn('[projects."/home/u/x"]', left)
+        self.assertNotIn("hook permission_required --agent codex", left)
+
+    def test_inline_permission_hook_counts_and_is_not_duplicated(self):
+        # `hooks = [{...}]` is the same array as the table form; the command
+        # scan must see it before appending a second permission hook.
+        path = an.codex_config_path()
+        prefix = an._hook_prefix("codex")
+        original = self.legacy(prefix) + (
+            "[[hooks.PermissionRequest]]\r\n"
+            'hooks = [{ type = "command", command = '
+            + an.toml_string(prefix + " hook permission_required --agent codex")
+            + ', async = true }]\r\n'
+        )
+        self.write(path, original)
+        result = an.install_codex_hooks()
+        self.assertFalse(result["changed"], result)
+        self.assertEqual(self.read(path).decode("utf-8"), original)
+
+    def test_quoted_project_key_with_escapes_does_not_break_upgrade(self):
+        # `_toml_key_path` returns None for escapes like a Windows path; the
+        # permission-owner scan must not slice that None.
+        path = an.codex_config_path()
+        prefix = an._hook_prefix("codex")
+        project_key = '[projects."C:\\\\Users\\\\o\\\\x"]\r\ntrust_level = "trusted"\r\n'
+        self.write(path, self.legacy(prefix) + project_key)
+        result = an.install_codex_hooks()
+        self.assertTrue(result["changed"], result)
+        text = self.read(path).decode("utf-8")
+        self.assertIn("hook permission_required --agent codex", text)
+        self.assertIn(project_key, text)
+
+
 @unittest.skipIf(os.name == "nt", "os.symlink requires admin or developer mode on Windows")
 class TestSymlinkedAgentsMd(_Home):
     """CFG-2: AGENTS.md -> CLAUDE.md read as 'already gone' while the block stayed."""

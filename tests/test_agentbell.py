@@ -963,13 +963,16 @@ class TestHooks(unittest.TestCase):
     def test_codex_install_uninstall(self):
         result = an.install_hooks("codex")
         self.assertTrue(result["changed"])
-        self.assertEqual(result["notes"], [])
+        self.assertTrue(any("/hooks" in n and "trust" in n for n in result["notes"]),
+                        result["notes"])
         path = an.codex_config_path()
         with open(path) as fh:
             text = fh.read()
         self.assertIn("features.hooks = true", text)
         self.assertIn("[[hooks.Stop]]", text)
+        self.assertIn("[[hooks.PermissionRequest]]", text)
         self.assertIn("hook run_completed --agent codex", text)
+        self.assertIn("hook permission_required --agent codex", text)
         self.assertIn(an.TOML_START, text)
         # idempotent
         result2 = an.install_hooks("codex")
@@ -979,6 +982,7 @@ class TestHooks(unittest.TestCase):
             text = fh.read()
         self.assertNotIn("features.hooks = true", text)
         self.assertNotIn(an.TOML_START, text)
+        self.assertNotIn("PermissionRequest", text)
 
     def test_codex_keeps_host_tables_written_inside_the_block(self):
         """Codex writes its own tables between the agentbell markers.
